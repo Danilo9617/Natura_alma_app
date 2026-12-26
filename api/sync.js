@@ -22,7 +22,7 @@ export async function GET(request) {
 
     if (!hasDrive) {
       return jsonResponse(
-        { ok: false, error: "Faltan variables de Google Sheets en Vercel (GOOGLE_SERVICE_ACCOUNT_EMAIL, GOOGLE_PRIVATE_KEY, GOOGLE_SPREADSHEET_ID)." },
+        { ok: false, error: "Faltan variables de Google Sheets en Vercel." },
         503
       );
     }
@@ -31,6 +31,7 @@ export async function GET(request) {
     return jsonResponse({
       ok: true,
       empty: result.empty,
+      rev: result.rev || 0,
       spreadsheetTitle: result.spreadsheetTitle,
       data: result.data || null,
     });
@@ -72,7 +73,20 @@ export async function POST(request) {
       return jsonResponse({ ok: false, error: validationError }, 400);
     }
 
-    const result = await saveStateToGoogleSheets(payload);
+    const expectedRev = parsed.body?.expectedRev;
+    const force = Boolean(parsed.body?.force);
+
+    const result = await saveStateToGoogleSheets(payload, { expectedRev, force });
+    if (result.conflict) {
+      return jsonResponse({
+        ok: false,
+        conflict: true,
+        rev: result.rev,
+        data: result.data,
+        error: "Se detectaron cambios más recientes en otro dispositivo.",
+      }, 409);
+    }
+
     return jsonResponse({ ok: true, ...result });
   } catch (err) {
     console.error("[api/sync POST]", err);

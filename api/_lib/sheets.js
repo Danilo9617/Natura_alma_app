@@ -23,6 +23,10 @@ function normalizePrivateKey(rawKey) {
   return key.replace(/\\n/g, "\n");
 }
 
+function hashCatalog(catalogo) {
+  return crypto.createHash("sha256").update(JSON.stringify(catalogo || [])).digest("hex").slice(0, 16);
+}
+
 export function buildServiceAccountJwt(email, rawPrivateKey, nowSeconds = Math.floor(Date.now() / 1000)) {
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
   const claims = Buffer.from(JSON.stringify({
@@ -93,16 +97,13 @@ export function chunkJsonString(str, chunkSize = CHUNK_SIZE) {
   return chunks.length ? chunks : [[""]];
 }
 
-async function ensureRequiredSheets(token, spreadsheetId) {
-  const meta = await sheetsFetch(token, spreadsheetId, "?fields=sheets.properties.title");
-  const existing = new Set((meta.sheets || []).map((s) => s.properties?.title));
-
+async function ensureRequiredSheets(token, spreadsheetId, existingSet) {
   const needed = [
     { title: JSON_SHEET, hidden: true },
     ...Object.values(MIRROR_SHEETS).map((title) => ({ title, hidden: false })),
-  ].filter((s) => !existing.has(s.title));
+  ].filter((s) => !existingSet.has(s.title));
 
-  if (!needed.length) return;
+  if (!needed.length) return false;
 
   await sheetsFetch(token, spreadsheetId, ":batchUpdate", {
     method: "POST",
@@ -117,6 +118,7 @@ async function ensureRequiredSheets(token, spreadsheetId) {
       })),
     }),
   });
+  return true;
 }
 
 export function buildMirrorTables(state) {
@@ -171,6 +173,20 @@ export function buildMirrorTables(state) {
   return { pedidos, pagos, stock, ciclos, catalogo };
 }
 
+function parseJsonSheetRows(rows) {
+  const raw = rows.map((r) => String(r[0] || "")).join("");
+  const rev = Number(rows[0]?.[1]) || 0;
+  const catalogHash = String(rows[2]?.[1] || "");
+  const chunkCount = rows.filter((r) => String(r[0] || "").length > 0).length;
+  if (!raw.trim()) {
+    return { empty: true, rev, catalogHash, chunkCount, data: null };
+  }
+  const data = JSON.parse(raw);
+  const effectiveRev = rev || Number(data.rev) || 1;
+  data.rev = effectiveRev;
+  return { empty: false, rev: effectiveRev, catalogHash, chunkCount, data };
+}
+
 export async function loadStateFromGoogleSheets() {
   const spreadsheetId = process.env.GOOGLE_SPREADSHEET_ID;
   if (!spreadsheetId) throw new Error("Falta GOOGLE_SPREADSHEET_ID en Vercel.");
@@ -181,51 +197,90 @@ export async function loadStateFromGoogleSheets() {
   const existing = new Set((meta.sheets || []).map((s) => s.properties?.title));
 
   if (!existing.has(JSON_SHEET)) {
-    return { empty: true, spreadsheetTitle: title };
+    return { empty: true, rev: 0, spreadsheetTitle: title };
   }
 
   const res = await sheetsFetch(
     token,
     spreadsheetId,
-    `/values/${encodeURIComponent(`${JSON_SHEET}!A1:A200`)}`
+    `/values/${encodeURIComponent(`${JSON_SHEET}!A1:B200`)}`
   );
-  const rows = res.values || [];
-  const raw = rows.map((r) => String(r[0] || "")).join("");
-  if (!raw.trim()) {
-    return { empty: true, spreadsheetTitle: title };
-  }
-
-  const data = JSON.parse(raw);
-  return { empty: false, spreadsheetTitle: title, data };
+  const parsed = parseJsonSheetRows(res.values || []);
+  return {
+    empty: parsed.empty,
+    rev: parsed.rev,
+    spreadsheetTitle: title,
+    data: parsed.data,
+  };
 }
 
-export async function saveStateToGoogleSheets(state) {
+export async function saveStateToGoogleSheets(state, options = {}) {
   const spreadsheetId = process.env.GOOGLE_SPREADSHEET_ID;
   if (!spreadsheetId) throw new Error("Falta GOOGLE_SPREADSHEET_ID en Vercel.");
 
   const token = await getGoogleAccessToken();
-  await ensureRequiredSheets(token, spreadsheetId);
+  const meta = await sheetsFetch(token, spreadsheetId, "?fields=sheets.properties.title");
+  const existing = new Set((meta.sheets || []).map((s) => s.properties?.title));
+  const createdSheets = await ensureRequiredSheets(token, spreadsheetId, existing);
 
-  const chunks = chunkJsonString(JSON.stringify(state));
-  const tables = buildMirrorTables(state);
+  let current = { empty: true, rev: 0, catalogHash: "", chunkCount: 0, data: null };
+  if (existing.has(JSON_SHEET)) {
+    const res = await sheetsFetch(
+      token,
+      spreadsheetId,
+      `/values/${encodeURIComponent(`${JSON_SHEET}!A1:B200`)}`
+    );
+    current = parseJsonSheetRows(res.values || []);
+  }
 
-  const clearRanges = [
-    `${JSON_SHEET}!A:A`,
-    ...Object.values(MIRROR_SHEETS).map((name) => `${name}!A:Z`),
+  if (
+    !options.force &&
+    !current.empty &&
+    options.expectedRev != null &&
+    Number(options.expectedRev) !== current.rev
+  ) {
+    return {
+      conflict: true,
+      rev: current.rev,
+      data: current.data,
+    };
+  }
+
+  const nextRev = current.rev + 1;
+  const savedAt = new Date().toISOString();
+  const nextCatalogHash = hashCatalog(state.catalogo);
+  const shouldUpdateCatalog = createdSheets || !existing.has(MIRROR_SHEETS.catalogo) || nextCatalogHash !== current.catalogHash;
+
+  const stateToSave = { ...state, rev: nextRev, updatedAt: savedAt };
+  const chunks = chunkJsonString(JSON.stringify(stateToSave));
+  const tables = buildMirrorTables(stateToSave);
+
+  // Clear only readable mirror tabs before rewriting; never clear _APP_JSON before writing new chunks
+  const mirrorClearRanges = [
+    `${MIRROR_SHEETS.pedidos}!A:Z`,
+    `${MIRROR_SHEETS.pagos}!A:Z`,
+    `${MIRROR_SHEETS.stock}!A:Z`,
+    `${MIRROR_SHEETS.ciclos}!A:Z`,
   ];
+  if (shouldUpdateCatalog) mirrorClearRanges.push(`${MIRROR_SHEETS.catalogo}!A:Z`);
+
   await sheetsFetch(token, spreadsheetId, "/values:batchClear", {
     method: "POST",
-    body: JSON.stringify({ ranges: clearRanges }),
+    body: JSON.stringify({ ranges: mirrorClearRanges }),
   });
 
   const dataRanges = [
     { range: `${JSON_SHEET}!A1`, values: chunks },
+    { range: `${JSON_SHEET}!B1:B3`, values: [[String(nextRev)], [savedAt], [nextCatalogHash]] },
     { range: `${MIRROR_SHEETS.pedidos}!A1`, values: tables.pedidos },
     { range: `${MIRROR_SHEETS.pagos}!A1`, values: tables.pagos },
     { range: `${MIRROR_SHEETS.stock}!A1`, values: tables.stock },
     { range: `${MIRROR_SHEETS.ciclos}!A1`, values: tables.ciclos },
-    { range: `${MIRROR_SHEETS.catalogo}!A1`, values: tables.catalogo },
   ];
+  if (shouldUpdateCatalog) {
+    dataRanges.push({ range: `${MIRROR_SHEETS.catalogo}!A1`, values: tables.catalogo });
+  }
+
   await sheetsFetch(token, spreadsheetId, "/values:batchUpdate", {
     method: "POST",
     body: JSON.stringify({
@@ -234,8 +289,20 @@ export async function saveStateToGoogleSheets(state) {
     }),
   });
 
+  // Only trim trailing cells in _APP_JSON after new payload is safely committed
+  if (current.chunkCount > chunks.length) {
+    const startRow = chunks.length + 1;
+    await sheetsFetch(token, spreadsheetId, "/values:batchClear", {
+      method: "POST",
+      body: JSON.stringify({ ranges: [`${JSON_SHEET}!A${startRow}:A${current.chunkCount}`] }),
+    });
+  }
+
   return {
-    savedAt: new Date().toISOString(),
+    conflict: false,
+    rev: nextRev,
+    savedAt,
+    catalogSynced: shouldUpdateCatalog,
     counts: {
       pedidos: (state.pedidos || []).length,
       pagos: (state.pagos || []).length,

@@ -271,7 +271,7 @@ function updateSyncPill(statusOverride) {
   }
 }
 
-async function pushToDrive(silent = false) {
+async function pushToDrive(silent = false, options = {}) {
   if (!navigator.onLine) {
     if (!silent) showToast("Sin internet. Se subirá automáticamente al reconectar.");
     return false;
@@ -295,7 +295,11 @@ async function pushToDrive(silent = false) {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ data: state }),
+      body: JSON.stringify({
+        data: state,
+        expectedRev: state.rev || 0,
+        force: Boolean(options.force),
+      }),
     });
     const json = await res.json().catch(() => ({}));
     if (res.status === 401) {
@@ -305,7 +309,21 @@ async function pushToDrive(silent = false) {
       showAuthOverlay("Tu sesión expiró. Ingresa tu clave nuevamente.");
       return false;
     }
+    if (res.status === 409 && json.conflict && json.data && !options._retried) {
+      state = mergeStates(state, json.data, json.rev);
+      await saveStateLocal(state);
+      ui.cycleView = state.config.cicloActivo;
+      renderAll();
+      isSyncing = false;
+      const ok = await pushToDrive(silent, { _retried: true });
+      if (ok && !silent) showToast("Cambios combinados y guardados en Drive");
+      return ok;
+    }
     if (!res.ok || !json.ok) throw new Error(json.error || "Error al guardar en Drive");
+    if (json.rev != null) {
+      state.rev = json.rev;
+      await saveStateLocal(state);
+    }
     isSyncing = false;
     saveSyncCfg({ pendingSync: false, lastSync: json.savedAt || new Date().toISOString() });
     if (!silent) showToast("Guardado en Google Drive");
@@ -359,13 +377,14 @@ async function pullFromDrive(silent = false) {
     if (json.empty) {
       if (state.pedidos && state.pedidos.length > 0) {
         if (!silent) showToast("Hoja lista. Subiendo datos a Drive...");
-        return await pushToDrive(silent);
+        return await pushToDrive(silent, { force: true });
       }
       if (!silent) showToast("Hoja conectada. Carga tu respaldo inicial en Ajustes → Drive.");
       return true;
     }
     if (json.data && Array.isArray(json.data.pedidos)) {
-      state = json.data;
+      state = ensureStateDefaults(json.data);
+      state.rev = json.rev || state.rev || 1;
       await saveStateLocal(state);
       ui.cycleView = state.config.cicloActivo;
       saveSyncCfg({ pendingSync: false, lastSync: new Date().toISOString() });
@@ -380,6 +399,110 @@ async function pullFromDrive(silent = false) {
     if (!silent) showToast("Error Drive: " + err.message);
     return false;
   }
+}
+
+function genId(prefix) {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeClientName(name) {
+  return String(name || "").trim().replace(/\s+/g, " ");
+}
+
+function clientKey(name) {
+  return normalizeClientName(name).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+function ensureStateDefaults(obj) {
+  if (!obj || typeof obj !== "object") return obj;
+  if (!Array.isArray(obj.clientes)) obj.clientes = [];
+  if (!Array.isArray(obj._deletedIds)) obj._deletedIds = [];
+  if (obj.rev == null) obj.rev = 0;
+  if (obj.config && obj.config.datosPago == null) obj.config.datosPago = "";
+  return obj;
+}
+
+function recordDeletion(id) {
+  if (!id) return;
+  if (!Array.isArray(state._deletedIds)) state._deletedIds = [];
+  if (!state._deletedIds.includes(id)) {
+    state._deletedIds.push(id);
+    if (state._deletedIds.length > 250) state._deletedIds = state._deletedIds.slice(-250);
+  }
+}
+
+function mergeByKey(localArr, remoteArr, keyFn, deletedSet) {
+  const map = new Map();
+  for (const item of (remoteArr || [])) {
+    const k = keyFn(item);
+    if (k && !deletedSet.has(k)) map.set(k, item);
+  }
+  for (const item of (localArr || [])) {
+    const k = keyFn(item);
+    if (!k || deletedSet.has(k)) continue;
+    const prev = map.get(k);
+    if (!prev || String(item.updatedAt || "") >= String(prev.updatedAt || "")) {
+      map.set(k, item);
+    }
+  }
+  return Array.from(map.values());
+}
+
+function mergeStates(local, remote, serverRev) {
+  const l = ensureStateDefaults(local);
+  const r = ensureStateDefaults(remote);
+  const deletedSet = new Set([...(r._deletedIds || []), ...(l._deletedIds || [])]);
+  return {
+    ...r,
+    ...l,
+    rev: serverRev || r.rev || l.rev || 0,
+    config: { ...(r.config || {}), ...(l.config || {}) },
+    pedidos: mergeByKey(l.pedidos, r.pedidos, (x) => x.id, deletedSet),
+    pagos: mergeByKey(l.pagos, r.pagos, (x) => x.id, deletedSet),
+    stock: mergeByKey(l.stock, r.stock, (x) => x.id, deletedSet),
+    ciclos: mergeByKey(l.ciclos, r.ciclos, (x) => x.nombre, deletedSet),
+    clientes: mergeByKey(l.clientes, r.clientes, (x) => clientKey(x.nombre), deletedSet),
+    catalogo: mergeByKey(l.catalogo, r.catalogo, (x) => x.codigo, deletedSet),
+    _deletedIds: Array.from(deletedSet).slice(-250),
+  };
+}
+
+function resolveCanonicalClientName(rawName) {
+  const clean = normalizeClientName(rawName);
+  const key = clientKey(clean);
+  if (!key) return "";
+  for (const c of (state.clientes || [])) {
+    if (clientKey(c.nombre) === key) return c.nombre;
+  }
+  for (const p of state.pedidos) {
+    if (p.tipo !== "Propio Alma" && clientKey(p.persona) === key) return normalizeClientName(p.persona);
+  }
+  for (const pg of state.pagos) {
+    if (clientKey(pg.persona) === key) return normalizeClientName(pg.persona);
+  }
+  return clean;
+}
+
+function getClientProfile(nombre) {
+  const key = clientKey(nombre);
+  return (state.clientes || []).find((c) => clientKey(c.nombre) === key) || null;
+}
+
+function formatWaPhone(rawPhone) {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.length === 10 && digits.startsWith("3")) return "57" + digits;
+  return digits;
+}
+
+function openWhatsApp(clientName, text) {
+  const profile = getClientProfile(clientName);
+  const phone = formatWaPhone(profile?.telefono);
+  const base = phone ? `https://wa.me/${phone}` : "https://wa.me/";
+  window.open(`${base}?text=${encodeURIComponent(text)}`, "_blank");
 }
 
 function fmtCOP(n) {
@@ -437,10 +560,16 @@ function getCatalogByCode(code) {
 }
 
 function getUniqueClients() {
-  const set = new Set();
-  state.pedidos.forEach((p) => { if (p.tipo !== "Propio Alma" && p.persona) set.add(p.persona); });
-  state.pagos.forEach((p) => { if (p.persona && p.persona !== state.config.propietaria) set.add(p.persona); });
-  return Array.from(set).sort((a, b) => a.localeCompare(b, "es"));
+  const map = new Map();
+  const add = (n) => {
+    const clean = normalizeClientName(n);
+    const k = clientKey(clean);
+    if (k && !map.has(k)) map.set(k, clean);
+  };
+  (state.clientes || []).forEach((c) => add(c.nombre));
+  state.pedidos.forEach((p) => { if (p.tipo !== "Propio Alma" && p.persona) add(p.persona); });
+  state.pagos.forEach((p) => { if (p.persona && clientKey(p.persona) !== clientKey(state.config.propietaria)) add(p.persona); });
+  return Array.from(map.values()).sort((a, b) => a.localeCompare(b, "es"));
 }
 
 function computeCycleMetrics(cicloNombre) {
@@ -458,23 +587,34 @@ function computeCycleMetrics(cicloNombre) {
   });
   const cycObj = getCycleObj(cicloNombre);
   const envio = cycObj && cycObj.gastoEnvio != null ? Number(cycObj.gastoEnvio) : Number(state.config.envioDefault) || 15000;
+  const facturaReal = cycObj && Number(cycObj.facturaNatura) > 0 ? Number(cycObj.facturaNatura) : null;
   const costoMayorTotal = costoMayorClientes + costoPropiosAlma;
   const gananciaClientes = ventasClientes - costoMayorClientes;
   const balanceNeto = ventasClientes - costoMayorTotal - envio;
+  const balanceReal = facturaReal != null ? ventasClientes - facturaReal : null;
   const recaudado = state.pagos.filter((pg) => pg.ciclo === cicloNombre).reduce((a, pg) => a + (Number(pg.monto) || 0), 0);
   const pendienteCiclo = Math.max(0, ventasClientes - recaudado);
-  return { rows, puntos, ventasClientes, costoMayorClientes, costoPropiosAlma, costoMayorTotal, envio, gananciaClientes, balanceNeto, recaudado, pendienteCiclo };
+  return { rows, puntos, ventasClientes, costoMayorClientes, costoPropiosAlma, costoMayorTotal, envio, facturaReal, gananciaClientes, balanceNeto, balanceReal, recaudado, pendienteCiclo };
 }
 
 function computeClientBalances() {
   const map = {};
-  const ensure = (name) => {
-    if (!map[name]) {
-      map[name] = { nombre: name, lineas: 0, totalCobrado: 0, totalPagado: 0, saldo: 0, cobroActivo: 0, pagadoActivo: 0, saldoActivo: 0, ultimoCiclo: "", ultimaFecha: "" };
+  const ensure = (rawName) => {
+    const clean = normalizeClientName(rawName);
+    const key = clientKey(clean);
+    if (!map[key]) {
+      const profile = getClientProfile(clean);
+      map[key] = {
+        nombre: profile ? profile.nombre : clean,
+        telefono: profile ? profile.telefono : "",
+        lineas: 0, totalCobrado: 0, totalPagado: 0, saldo: 0, saldoFavor: 0,
+        cobroActivo: 0, pagadoActivo: 0, saldoActivo: 0, ultimoCiclo: "", ultimaFecha: "",
+      };
     }
-    return map[name];
+    return map[key];
   };
   const activeCyc = state.config.cicloActivo;
+  const ownerKey = clientKey(state.config.propietaria);
   state.pedidos.forEach((p) => {
     if (p.tipo === "Propio Alma" || p.estado === "Cancelado" || !p.persona) return;
     const c = ensure(p.persona);
@@ -486,17 +626,19 @@ function computeClientBalances() {
     if (p.ciclo === activeCyc) c.cobroActivo += total;
   });
   state.pagos.forEach((pg) => {
-    if (!pg.persona || pg.persona === state.config.propietaria) return;
+    if (!pg.persona || clientKey(pg.persona) === ownerKey) return;
     const c = ensure(pg.persona);
     const m = Number(pg.monto) || 0;
     c.totalPagado += m;
     if (pg.ciclo === activeCyc) c.pagadoActivo += m;
   });
   Object.values(map).forEach((c) => {
-    c.saldo = Math.max(0, c.totalCobrado - c.totalPagado);
+    const diff = c.totalCobrado - c.totalPagado;
+    c.saldo = Math.max(0, diff);
+    c.saldoFavor = Math.max(0, -diff);
     c.saldoActivo = Math.max(0, c.cobroActivo - c.pagadoActivo);
   });
-  return Object.values(map).sort((a, b) => (b.saldo - a.saldo) || a.nombre.localeCompare(b.nombre, "es"));
+  return Object.values(map).sort((a, b) => (b.saldo - a.saldo) || (b.saldoFavor - a.saldoFavor) || a.nombre.localeCompare(b.nombre, "es"));
 }
 
 function computeStockStatus(item) {
@@ -519,10 +661,11 @@ function computeProductAlerts() {
 
   state.pedidos.forEach((p) => {
     if (p.tipo === "Propio Alma" || p.estado === "Cancelado" || !p.persona || !p.codigo) return;
-    const key = `${p.persona}||${p.codigo}`;
+    const canonical = resolveCanonicalClientName(p.persona);
+    const key = `${clientKey(canonical)}||${p.codigo}`;
     const dt = getCycleDate(p.ciclo);
     if (!hist[key]) {
-      hist[key] = { cliente: p.persona, codigo: p.codigo, producto: p.producto, categoria: p.categoria || "Otros", aroma: p.aroma || "", ultimoCiclo: p.ciclo, ultimaFecha: dt, veces: Number(p.cantidad) || 1 };
+      hist[key] = { cliente: canonical, codigo: p.codigo, producto: p.producto, categoria: p.categoria || "Otros", aroma: p.aroma || "", ultimoCiclo: p.ciclo, ultimaFecha: dt, veces: Number(p.cantidad) || 1 };
     } else {
       hist[key].veces += Number(p.cantidad) || 1;
       if (dt >= hist[key].ultimaFecha) { hist[key].ultimaFecha = dt; hist[key].ultimoCiclo = p.ciclo; }
@@ -721,9 +864,15 @@ function viewInicio() {
       <div class="fin-line"><span>Productos propios de ${esc(state.config.propietaria)} (mi costo)</span><span>-${fmtCOP(m.costoPropiosAlma)}</span></div>
       <div class="fin-line"><span>Gasto envío / flete</span><span>-${fmtCOP(m.envio)}</span></div>
       <div class="fin-line">
-        <span>Balance neto</span>
+        <span>Balance neto estimado</span>
         <strong style="color:${m.balanceNeto >= 0 ? "var(--sage)" : "var(--rose)"};">${fmtCOP(m.balanceNeto)}</strong>
       </div>
+      ${m.facturaReal != null ? `
+      <div class="fin-line"><span>Factura Natura real</span><strong>-${fmtCOP(m.facturaReal)}</strong></div>
+      <div class="fin-line">
+        <span>Balance real (Cobros - Factura)</span>
+        <strong style="color:${m.balanceReal >= 0 ? "var(--sage)" : "var(--rose)"};">${fmtCOP(m.balanceReal)}</strong>
+      </div>` : ""}
     </div>
 
     <div class="grid-2">
@@ -809,9 +958,10 @@ function viewPedidos() {
           </div>
 
           <div class="item-footer">
-            <button class="btn btn-ghost btn-sm" onclick="cycleOrderStatus('${esc(p.id)}')">${ICO.refresh} Cambiar estado</button>
+            <button class="btn btn-ghost btn-sm" onclick="cycleOrderStatus('${esc(p.id)}')">${ICO.refresh} Estado</button>
             <div class="row">
-              <button class="btn btn-soft btn-sm" onclick="openOrderModal('${esc(p.id)}')">${ICO.edit} Editar</button>
+              <button class="btn btn-soft btn-sm" onclick="moveOrderToStock('${esc(p.id)}')" title="Pasar a stock">${ICO.box} Stock</button>
+              <button class="btn btn-soft btn-sm" onclick="openOrderModal('${esc(p.id)}')">${ICO.edit}</button>
               <button class="btn btn-danger btn-sm" onclick="deleteOrder('${esc(p.id)}')" aria-label="Eliminar">${ICO.trash}</button>
             </div>
           </div>
@@ -847,7 +997,7 @@ function viewCobros() {
             </div>
           </div>
           <div class="item-footer">
-            <span></span>
+            <button class="btn btn-wa btn-sm" onclick="sendWhatsAppReceipt('${esc(pg.id)}')">${ICO.wa} Comprobante</button>
             <div class="row">
               <button class="btn btn-soft btn-sm" onclick="openEditPaymentModal('${esc(pg.id)}')">${ICO.edit} Editar</button>
               <button class="btn btn-danger btn-sm" onclick="deletePayment('${esc(pg.id)}')" aria-label="Eliminar">${ICO.trash}</button>
@@ -867,15 +1017,18 @@ function viewCobros() {
             <div class="item-main">
               <div class="row" style="justify-content:space-between;">
                 <div class="item-title">${esc(c.nombre)}</div>
-                <span class="badge ${c.saldo > 0 ? "badge-red" : "badge-green"}">${c.saldo > 0 ? "Debe " + fmtCOP(c.saldo) : "Al día"}</span>
+                <span class="badge ${c.saldo > 0 ? "badge-red" : (c.saldoFavor > 0 ? "badge-plum" : "badge-green")}">${c.saldo > 0 ? "Debe " + fmtCOP(c.saldo) : (c.saldoFavor > 0 ? "A favor " + fmtCOP(c.saldoFavor) : "Al día")}</span>
               </div>
-              <div class="item-meta">${c.lineas} productos · Último: ${esc(c.ultimoCiclo)}</div>
+              <div class="item-meta">${c.lineas} productos · Último: ${esc(c.ultimoCiclo)}${c.telefono ? ` · ${esc(c.telefono)}` : ""}</div>
               <div class="item-meta">Histórico: ${fmtCOP(c.totalCobrado)} · Pagado: ${fmtCOP(c.totalPagado)}</div>
             </div>
           </div>
           <div class="item-footer">
-            <button class="btn btn-ghost btn-sm" onclick="openClientDetail('${esc(c.nombre)}')">${ICO.list} Ver historial</button>
-            ${c.saldo > 0 ? `<button class="btn btn-green btn-sm" onclick="openPaymentModal('${esc(c.nombre)}', ${c.saldo}, '${esc(state.config.cicloActivo)}')">${ICO.plus} Registrar pago</button>` : ""}
+            <button class="btn btn-ghost btn-sm" onclick="openClientDetail('${esc(c.nombre)}')">${ICO.list} Detalle</button>
+            <div class="row">
+              ${c.saldo > 0 ? `<button class="btn btn-wa btn-sm" onclick="sendWhatsAppDebt('${esc(c.nombre)}')">${ICO.wa} Cobrar</button>` : ""}
+              ${c.saldo > 0 ? `<button class="btn btn-green btn-sm" onclick="openPaymentModal('${esc(c.nombre)}', ${c.saldo}, '${esc(state.config.cicloActivo)}')">${ICO.plus} Pagar</button>` : ""}
+            </div>
           </div>
         </div>`).join("");
   }
@@ -1063,7 +1216,37 @@ function sendWhatsAppAlert(cliente, producto, precioInter, precioRev, enPromo, s
     msg += `.`;
   }
   msg += ` ¡Avísame si te lo aparto!`;
-  window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+  openWhatsApp(cliente, msg);
+}
+
+function sendWhatsAppDebt(nombre) {
+  const bal = computeClientBalances().find((c) => clientKey(c.nombre) === clientKey(nombre));
+  if (!bal || bal.saldo <= 0) return showToast("Este cliente no tiene saldo pendiente.");
+  const recentOrders = state.pedidos
+    .filter((p) => clientKey(p.persona) === clientKey(nombre) && p.tipo !== "Propio Alma" && p.estado !== "Cancelado" && p.ciclo === bal.ultimoCiclo);
+  let msg = `¡Hola ${bal.nombre}! Te comparto el resumen de tu pedido Natura (${bal.ultimoCiclo}):\n`;
+  recentOrders.forEach((p) => {
+    const qty = Number(p.cantidad) || 1;
+    msg += `• ${qty > 1 ? qty + "x " : ""}${p.producto}: ${fmtCOP((Number(p.precioIntermedio) || 0) * qty)}\n`;
+  });
+  msg += `\nSaldo pendiente: *${fmtCOP(bal.saldo)}*`;
+  if (state.config.datosPago) msg += `\n\nDatos de pago: ${state.config.datosPago}`;
+  msg += `\n¡Muchas gracias!`;
+  openWhatsApp(bal.nombre, msg);
+}
+
+function sendWhatsAppReceipt(paymentId) {
+  const pg = state.pagos.find((x) => x.id === paymentId);
+  if (!pg) return;
+  const bal = computeClientBalances().find((c) => clientKey(c.nombre) === clientKey(pg.persona));
+  let msg = `¡Hola ${pg.persona}! Confirmo que recibí tu pago de *${fmtCOP(pg.monto)}* por ${pg.medio || "Efectivo"} (${pg.fecha}).`;
+  if (bal) {
+    if (bal.saldo > 0) msg += ` Tu saldo pendiente queda en *${fmtCOP(bal.saldo)}*.`;
+    else if (bal.saldoFavor > 0) msg += ` Quedas con un saldo a favor de *${fmtCOP(bal.saldoFavor)}*.`;
+    else msg += ` ¡Quedas 100% al día!`;
+  }
+  msg += ` ¡Muchas gracias!`;
+  openWhatsApp(pg.persona, msg);
 }
 
 function quickOrderFromAlert(cliente, codigo) {
@@ -1245,14 +1428,15 @@ function updateOrderPreview() {
 async function saveOrder(editId) {
   const ciclo = document.getElementById("fPedCiclo").value;
   const tipo = document.getElementById("fPedTipo").value;
-  const persona = document.getElementById("fPedPersona").value.trim() || (tipo === "Propio Alma" ? state.config.propietaria : "");
+  const rawPersona = document.getElementById("fPedPersona").value.trim() || (tipo === "Propio Alma" ? state.config.propietaria : "");
+  const persona = tipo === "Propio Alma" ? normalizeClientName(rawPersona) : resolveCanonicalClientName(rawPersona);
   const codigo = document.getElementById("fPedCodigo").value.trim();
   const producto = document.getElementById("fPedProducto").value.trim();
   if (!persona) return showToast("Escribe el nombre de la persona.");
   if (!producto && !codigo) return showToast("Selecciona o escribe un producto.");
 
   const rec = {
-    id: editId || ("PED-" + Date.now().toString().slice(-6)),
+    id: editId || genId("PED"),
     ciclo, fecha: getCycleDate(ciclo), persona, tipo,
     codigo: codigo || "SIN-COD",
     producto: producto || `Producto ${codigo}`,
@@ -1265,6 +1449,7 @@ async function saveOrder(editId) {
     precioRevista: Math.max(0, parseInt(document.getElementById("fPedRev").value, 10) || 0),
     estado: document.getElementById("fPedEstado").value,
     notas: document.getElementById("fPedNotas").value.trim(),
+    updatedAt: new Date().toISOString(),
   };
 
   if (editId) {
@@ -1283,11 +1468,31 @@ async function cycleOrderStatus(id) {
   if (!p) return;
   const seq = ["En preparación", "Pedido enviado", "Recibido", "Entregado"];
   p.estado = seq[(seq.indexOf(p.estado) + 1) % seq.length];
+  p.updatedAt = new Date().toISOString();
   await commitChange(`Estado: ${p.estado}`);
+}
+
+function moveOrderToStock(id) {
+  const p = state.pedidos.find((x) => x.id === id);
+  if (!p) return;
+  const cat = getCatalogByCode(p.codigo);
+  openStockModal(null, {
+    codigo: p.codigo === "SIN-COD" ? "" : p.codigo,
+    producto: p.producto,
+    linea: (cat && cat.linea) || "Natura",
+    categoria: p.categoria || "Otros",
+    aroma: p.aroma || "",
+    cantidad: Number(p.cantidad) || 1,
+    precioMayor: Number(p.precioMayor) || 0,
+    precioIntermedio: Number(p.precioIntermedio) || 0,
+    precioRevista: Number(p.precioRevista) || 0,
+    notas: `Desde pedido ${p.ciclo}`,
+  });
 }
 
 async function deleteOrder(id, fromModal = false) {
   if (!confirm("¿Eliminar este pedido?")) return;
+  recordDeletion(id);
   state.pedidos = state.pedidos.filter((x) => x.id !== id);
   if (fromModal) closeModal();
   await commitChange("Pedido eliminado");
@@ -1344,16 +1549,17 @@ function openEditPaymentModal(id) {
 }
 
 async function savePayment(editId = "") {
-  const persona = document.getElementById("fPagPersona").value.trim();
+  const persona = resolveCanonicalClientName(document.getElementById("fPagPersona").value);
   const monto = parseInt(document.getElementById("fPagMonto").value, 10) || 0;
   if (!persona || monto <= 0) return showToast("Indica cliente y monto mayor a 0.");
   const rec = {
-    id: editId || ("PAG-" + Date.now().toString().slice(-6)),
+    id: editId || genId("PAG"),
     fecha: document.getElementById("fPagFecha").value || todayISO(),
     ciclo: document.getElementById("fPagCiclo").value,
     persona, monto,
     medio: document.getElementById("fPagMedio").value,
     notas: document.getElementById("fPagNotas").value.trim(),
+    updatedAt: new Date().toISOString(),
   };
   if (editId) {
     const idx = state.pagos.findIndex((x) => x.id === editId);
@@ -1367,26 +1573,40 @@ async function savePayment(editId = "") {
 
 async function deletePayment(id, fromModal = false) {
   if (!confirm("¿Eliminar este pago?")) return;
+  recordDeletion(id);
   state.pagos = state.pagos.filter((x) => x.id !== id);
   if (fromModal) closeModal();
   await commitChange("Pago eliminado");
 }
 
 function openClientDetail(nombre) {
-  const bal = computeClientBalances().find((c) => c.nombre === nombre);
-  const peds = state.pedidos.filter((p) => p.persona === nombre && p.estado !== "Cancelado").slice().reverse();
-  const pags = state.pagos.filter((p) => p.persona === nombre).slice().reverse();
+  const key = clientKey(nombre);
+  const bal = computeClientBalances().find((c) => clientKey(c.nombre) === key);
+  const profile = getClientProfile(nombre) || { nombre, telefono: "", notas: "" };
+  const peds = state.pedidos.filter((p) => clientKey(p.persona) === key && p.estado !== "Cancelado").slice().reverse();
+  const pags = state.pagos.filter((p) => clientKey(p.persona) === key).slice().reverse();
 
-  openModal(nombre, `
+  openModal(bal?.nombre || nombre, `
     <div class="card" style="background:var(--surface-soft);">
       <div class="fin-line"><span>Total histórico cobrado</span><strong>${fmtCOP(bal?.totalCobrado || 0)}</strong></div>
       <div class="fin-line"><span>Total pagado</span><strong style="color:var(--sage);">${fmtCOP(bal?.totalPagado || 0)}</strong></div>
-      <div class="fin-line"><span>Saldo pendiente</span><strong style="color:${(bal?.saldo || 0) > 0 ? "var(--rose)" : "var(--sage)"};">${fmtCOP(bal?.saldo || 0)}</strong></div>
+      ${(bal?.saldoFavor || 0) > 0
+        ? `<div class="fin-line"><span>Saldo a favor</span><strong style="color:var(--plum);">${fmtCOP(bal.saldoFavor)}</strong></div>`
+        : `<div class="fin-line"><span>Saldo pendiente</span><strong style="color:${(bal?.saldo || 0) > 0 ? "var(--rose)" : "var(--sage)"};">${fmtCOP(bal?.saldo || 0)}</strong></div>`}
     </div>
 
     <div class="row" style="margin-bottom:14px;">
-      ${(bal?.saldo || 0) > 0 ? `<button class="btn btn-green grow" onclick="openPaymentModal('${esc(nombre)}', ${bal.saldo}, '${esc(state.config.cicloActivo)}')">${ICO.plus} Registrar pago</button>` : ""}
-      <button class="btn btn-soft" onclick="renameClient('${esc(nombre)}')">${ICO.edit} Renombrar</button>
+      ${(bal?.saldo || 0) > 0 ? `<button class="btn btn-wa grow" onclick="sendWhatsAppDebt('${esc(bal.nombre)}')">${ICO.wa} Cobrar</button>` : ""}
+      ${(bal?.saldo || 0) > 0 ? `<button class="btn btn-green grow" onclick="openPaymentModal('${esc(bal.nombre)}', ${bal.saldo}, '${esc(state.config.cicloActivo)}')">${ICO.plus} Pagar</button>` : ""}
+      <button class="btn btn-soft" onclick="renameClient('${esc(bal?.nombre || nombre)}')">${ICO.edit} Renombrar</button>
+    </div>
+
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-title">Contacto WhatsApp</div>
+      <div class="row">
+        <input id="fCliTel" type="tel" placeholder="Ej: 3001234567" value="${esc(profile.telefono || "")}" class="grow" />
+        <button class="btn btn-primary btn-sm" onclick="saveClientPhone('${esc(bal?.nombre || nombre)}')">Guardar</button>
+      </div>
     </div>
 
     <div class="card-title">Pedidos (${peds.length})</div>
@@ -1407,21 +1627,40 @@ function openClientDetail(nombre) {
   `);
 }
 
+async function saveClientPhone(nombre) {
+  const tel = document.getElementById("fCliTel").value.trim();
+  const key = clientKey(nombre);
+  if (!Array.isArray(state.clientes)) state.clientes = [];
+  const idx = state.clientes.findIndex((c) => clientKey(c.nombre) === key);
+  const rec = {
+    id: idx >= 0 ? state.clientes[idx].id : genId("CLI"),
+    nombre: normalizeClientName(nombre),
+    telefono: tel,
+    notas: idx >= 0 ? (state.clientes[idx].notas || "") : "",
+    updatedAt: new Date().toISOString(),
+  };
+  if (idx >= 0) state.clientes[idx] = rec;
+  else state.clientes.push(rec);
+  await commitChange("Teléfono guardado");
+}
+
 async function renameClient(oldName) {
   const newName = prompt("Nuevo nombre para este cliente:", oldName);
-  if (!newName || !newName.trim() || newName.trim() === oldName) return;
-  const clean = newName.trim();
-  state.pedidos.forEach((p) => { if (p.persona === oldName) p.persona = clean; });
-  state.pagos.forEach((p) => { if (p.persona === oldName) p.persona = clean; });
+  if (!newName || !newName.trim() || normalizeClientName(newName) === oldName) return;
+  const clean = normalizeClientName(newName);
+  const oldKey = clientKey(oldName);
+  state.pedidos.forEach((p) => { if (clientKey(p.persona) === oldKey) { p.persona = clean; p.updatedAt = new Date().toISOString(); } });
+  state.pagos.forEach((p) => { if (clientKey(p.persona) === oldKey) { p.persona = clean; p.updatedAt = new Date().toISOString(); } });
+  (state.clientes || []).forEach((c) => { if (clientKey(c.nombre) === oldKey) { c.nombre = clean; c.updatedAt = new Date().toISOString(); } });
   closeModal();
   await commitChange(`Renombrado: ${oldName} → ${clean}`);
 }
 
-function openStockModal(editId = null) {
-  const s = editId ? state.stock.find((x) => x.id === editId) : {
+function openStockModal(editId = null, prefill = null) {
+  const s = editId ? state.stock.find((x) => x.id === editId) : Object.assign({
     codigo: "", producto: "", linea: "Tododia", categoria: "Crema Corporal", aroma: "",
     cantidad: 1, precioMayor: 0, precioIntermedio: 0, precioRevista: 0, fechaVencimiento: "", notas: ""
-  };
+  }, prefill || {});
   openModal(editId ? "Editar Stock" : "Agregar al Stock", `
     <div class="field ac-wrap">
       <label>Buscar en catálogo (autocompletar)</label>
@@ -1495,7 +1734,7 @@ async function saveStock(editId) {
   const producto = document.getElementById("fStkProd").value.trim();
   if (!producto) return showToast("Escribe el nombre del producto.");
   const rec = {
-    id: editId || ("STK-" + Date.now().toString().slice(-5)),
+    id: editId || genId("STK"),
     codigo: document.getElementById("fStkCod").value.trim(),
     producto,
     linea: document.getElementById("fStkLinea").value.trim() || "Natura",
@@ -1507,6 +1746,7 @@ async function saveStock(editId) {
     precioRevista: Math.max(0, parseInt(document.getElementById("fStkRev").value, 10) || 0),
     fechaVencimiento: document.getElementById("fStkVenc").value || "",
     notas: document.getElementById("fStkNotas").value.trim(),
+    updatedAt: new Date().toISOString(),
   };
   if (editId) {
     const idx = state.stock.findIndex((x) => x.id === editId);
@@ -1520,6 +1760,7 @@ async function saveStock(editId) {
 
 async function deleteStock(id, fromModal = false) {
   if (!confirm("¿Eliminar este producto del stock?")) return;
+  recordDeletion(id);
   state.stock = state.stock.filter((x) => x.id !== id);
   if (fromModal) closeModal();
   await commitChange("Eliminado del stock");
@@ -1557,7 +1798,7 @@ function openSellStockModal(stockId) {
 async function confirmSellStock(stockId) {
   const s = state.stock.find((x) => x.id === stockId);
   if (!s) return;
-  const cliente = document.getElementById("fSellClient").value.trim();
+  const cliente = resolveCanonicalClientName(document.getElementById("fSellClient").value);
   const qty = Math.max(1, parseInt(document.getElementById("fSellQty").value, 10) || 1);
   const price = Math.max(0, parseInt(document.getElementById("fSellPrice").value, 10) || 0);
   const paid = document.getElementById("fSellPaid").value === "si";
@@ -1565,21 +1806,24 @@ async function confirmSellStock(stockId) {
   if (qty > s.cantidad) return showToast("No hay suficientes unidades.");
 
   s.cantidad -= qty;
+  s.updatedAt = new Date().toISOString();
   const cyc = state.config.cicloActivo;
   state.pedidos.push({
-    id: "PED-" + Date.now().toString().slice(-6),
+    id: genId("PED"),
     ciclo: cyc, fecha: todayISO(), persona: cliente, tipo: "Cliente",
     codigo: s.codigo || "STOCK", producto: s.producto,
     categoria: s.categoria || "Otros", aroma: s.aroma || "",
     cantidad: qty, puntosUnit: 0,
     precioMayor: s.precioMayor || 0, precioIntermedio: price, precioRevista: s.precioRevista || price,
     estado: "Entregado", notas: "Vendido desde Stock en casa",
+    updatedAt: new Date().toISOString(),
   });
   if (paid && price > 0) {
     state.pagos.push({
-      id: "PAG-" + Date.now().toString().slice(-6),
+      id: genId("PAG"),
       fecha: todayISO(), ciclo: cyc, persona: cliente, monto: price * qty,
       medio: "Efectivo", notas: `Venta desde stock (${s.producto})`,
+      updatedAt: new Date().toISOString(),
     });
   }
   closeModal();
@@ -1716,6 +1960,7 @@ function renderSettingsModal() {
         <div class="field"><label>Próximo (días)</label><input id="rProx" type="number" value="${cfg.diasProximo}" /></div>
       </div>
       <div class="field"><label>Nombre propietaria</label><input id="rProp" value="${esc(cfg.propietaria)}" /></div>
+      <div class="field"><label>Datos de pago para WhatsApp (Nequi / Daviplata)</label><input id="rDatosPago" placeholder="Ej: Nequi 300 123 4567" value="${esc(cfg.datosPago || "")}" /></div>
       <button class="btn btn-primary btn-block" onclick="saveRules()">Guardar reglas</button>
     `;
   }
@@ -1738,6 +1983,7 @@ async function saveRules() {
   state.config.diasCritico = Math.max(1, parseInt(document.getElementById("rCrit").value, 10) || 30);
   state.config.diasProximo = Math.max(1, parseInt(document.getElementById("rProx").value, 10) || 90);
   state.config.propietaria = document.getElementById("rProp").value.trim() || "Alma";
+  state.config.datosPago = (document.getElementById("rDatosPago")?.value || "").trim();
   closeModal();
   await commitChange("Reglas actualizadas");
 }
@@ -1923,14 +2169,14 @@ function importJSON(input) {
       const parsed = JSON.parse(reader.result);
       if (!parsed.pedidos || !parsed.catalogo) throw new Error("Archivo inválido");
       if (!confirm("¿Reemplazar los datos actuales con este respaldo?")) return;
-      state = parsed;
+      state = ensureStateDefaults(parsed);
       ui.cycleView = state.config.cicloActivo;
       closeModal();
       await saveStateLocal(state);
       renderAll();
       if (serverStatus.available && serverStatus.authenticated && serverStatus.driveReady && navigator.onLine) {
         showToast("Respaldo cargado. Subiendo a Google Drive...");
-        await pushToDrive(false);
+        await pushToDrive(false, { force: true });
       } else {
         showToast("Respaldo restaurado localmente");
       }
@@ -1983,14 +2229,14 @@ window.addEventListener("offline", () => updateSyncPill());
   }
   const saved = await loadStateLocal();
   if (saved && Array.isArray(saved.pedidos)) {
-    state = saved;
+    state = ensureStateDefaults(saved);
     if ((state.version || 1) < 2) {
       state.stock = [];
       state.version = 2;
       await saveStateLocal(state);
     }
   } else if (window.NATURA_SEED_DATA) {
-    state = JSON.parse(JSON.stringify(window.NATURA_SEED_DATA));
+    state = ensureStateDefaults(JSON.parse(JSON.stringify(window.NATURA_SEED_DATA)));
     await saveStateLocal(state);
   }
   ui.cycleView = state.config.cicloActivo;
