@@ -1,13 +1,22 @@
-const CACHE_NAME = "natura-alma-v6";
+const CACHE_NAME = "natura-alma-v7";
 const ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
-  "./app.js",
   "./seed-data.js",
   "./manifest.json",
   "./icon-192.png",
-  "./icon-512.png"
+  "./icon-512.png",
+  "./src/main.js",
+  "./src/utils.js",
+  "./src/state.js",
+  "./src/metrics.js",
+  "./src/api.js",
+  "./src/export.js",
+  "./src/catalog-parser.js",
+  "./src/pdf-reader.js",
+  "./src/views.js",
+  "./src/modals.js"
 ];
 
 self.addEventListener("install", (e) => {
