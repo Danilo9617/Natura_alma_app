@@ -1,8 +1,10 @@
 import {
+  buildNaturaOrderChecklist,
   computeClientBalances,
   getCatalogByCode,
   getClientProfile,
   getCycleObj,
+  getTopClients,
   getUniqueClients,
 } from "./metrics.js";
 import { getSyncCfg } from "./state.js";
@@ -22,7 +24,7 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
   const p = existing || {
     ciclo: (prefill && prefill.ciclo) || ui.cycleView || state.config.cicloActivo,
     persona: (prefill && prefill.persona) || "",
-    tipo: "Cliente",
+    tipo: (prefill && prefill.tipo) || "Cliente",
     codigo: (prefill && prefill.codigo) || "",
     producto: "",
     categoria: "Otros",
@@ -43,8 +45,12 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
       p.aroma = c.aroma;
       p.puntosUnit = c.puntos;
       p.precioRevista = c.precioRevista;
-      p.precioMayor = c.precioMayor || calcMayorFromRevista(c.precioRevista, state.config.descMayorPct);
-      p.precioIntermedio = c.precioIntermedio || calcIntermedio(p.precioMayor, p.precioRevista, state.config.redondeo);
+      p.precioMayor = c.precioRevista > 0
+        ? calcMayorFromRevista(c.precioRevista, state.config.descMayorPct)
+        : (c.precioMayor || 0);
+      p.precioIntermedio = c.precioRevista > 0
+        ? calcIntermedio(p.precioMayor, c.precioRevista, state.config.redondeo)
+        : (c.precioIntermedio || 0);
     }
   }
 
@@ -52,6 +58,7 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
     `<option value="${esc(c.nombre)}" ${c.nombre === p.ciclo ? "selected" : ""}>${esc(c.nombre)}</option>`
   ).join("");
   const clientsList = getUniqueClients(state).map((n) => `<option value="${esc(n)}"></option>`).join("");
+  const topClients = getTopClients(state, 8);
 
   return {
     title: existing ? "Editar Pedido" : "Nuevo Pedido",
@@ -68,6 +75,10 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
 
       <div class="field">
         <label>Persona que hace el pedido</label>
+        ${topClients.length ? `
+          <div class="quick-chips">
+            ${topClients.map((n) => `<button type="button" class="quick-chip ${clientKey(n) === clientKey(p.persona) ? "active" : ""}" data-action="pick-quick-client" data-target="fPedPersona" data-client="${esc(n)}">${esc(n)}</button>`).join("")}
+          </div>` : ""}
         <input id="fPedPersona" list="dlClients" placeholder="Ej: María, Laura, Carolina..." value="${esc(p.persona)}" />
         <datalist id="dlClients">${clientsList}</datalist>
       </div>
@@ -79,7 +90,7 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
       </div>
 
       <div class="grid-2">
-        <div class="field"><label>Código Natura</label><input id="fPedCodigo" value="${esc(p.codigo)}" placeholder="Ej: 147407" /></div>
+        <div class="field"><label>Código Natura (autocompleta)</label><input id="fPedCodigo" value="${esc(p.codigo)}" placeholder="Ej: 147407" data-input="order-code-lookup" /></div>
         <div class="field"><label>Puntos unitarios</label><input id="fPedPuntos" type="number" min="0" value="${p.puntosUnit}" data-input="order-preview" /></div>
       </div>
 
@@ -106,13 +117,13 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
       </div>
 
       <div class="info-box">
-        <strong>Mi costo</strong> (precio más bajo que cobra Natura) → <strong>Intermedio</strong> (cobro al cliente) → <strong>Revista</strong> (precio público).
+        <strong>Mi costo</strong> (${state.config.descMayorPct}% desc. consultora) → <strong>Intermedio</strong> (cobro al cliente) → <strong>Revista</strong> (público).
       </div>
 
       <div class="grid-3">
         <div class="field"><label style="color:var(--sage);">Mi costo (bajo)</label><input id="fPedMayor" type="number" min="0" step="100" value="${p.precioMayor}" data-input="order-price" /></div>
         <div class="field"><label style="color:var(--terracotta);">Intermedio</label><input id="fPedInter" type="number" min="0" step="500" value="${p.precioIntermedio}" data-input="order-preview" /></div>
-        <div class="field"><label>Revista</label><input id="fPedRev" type="number" min="0" step="100" value="${p.precioRevista}" data-input="order-price" /></div>
+        <div class="field"><label>Revista</label><input id="fPedRev" type="number" min="0" step="100" value="${p.precioRevista}" data-input="order-price-rev" /></div>
       </div>
 
       <div id="fPedPreview" class="card" style="background:var(--surface-soft);padding:10px 12px;margin-bottom:12px;"></div>
@@ -121,6 +132,7 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
 
       <div class="row">
         ${existing ? `<button class="btn btn-danger" data-action="delete-order" data-id="${esc(existing.id)}" data-from-modal="1">Eliminar</button>` : ""}
+        ${!existing ? `<button class="btn btn-soft grow" data-action="save-order-next">Guardar y +1</button>` : ""}
         <button class="btn btn-primary grow" data-action="save-order" data-id="${existing ? esc(existing.id) : ""}">Guardar pedido</button>
       </div>
     `,
@@ -128,19 +140,35 @@ export function buildOrderModalHtml(state, ui, editId = null, prefill = null) {
 }
 
 export function buildPaymentModalHtml(state, persona = "", montoSug = "", ciclo = "") {
+  const balances = computeClientBalances(state);
   const clientsList = getUniqueClients(state).map((n) => `<option value="${esc(n)}"></option>`).join("");
+  const debtorsFirst = balances.filter((c) => c.saldo > 0).map((c) => c.nombre);
+  const quickClients = Array.from(new Set([...debtorsFirst, ...getTopClients(state, 8)])).slice(0, 8);
   const cyc = ciclo || state.config.cicloActivo;
   const cycOptions = state.ciclos.map((c) =>
     `<option value="${esc(c.nombre)}" ${c.nombre === cyc ? "selected" : ""}>${esc(c.nombre)}</option>`
   ).join("");
+
+  const curBal = persona ? balances.find((b) => clientKey(b.nombre) === clientKey(persona)) : null;
+  const owed = curBal?.saldo || Number(montoSug) || 0;
 
   return {
     title: "Registrar Pago / Abono",
     html: `
       <div class="field">
         <label>Cliente</label>
+        ${quickClients.length ? `
+          <div class="quick-chips">
+            ${quickClients.map((n) => `<button type="button" class="quick-chip ${clientKey(n) === clientKey(persona) ? "active" : ""}" data-action="pick-payment-client" data-client="${esc(n)}">${esc(n)}</button>`).join("")}
+          </div>` : ""}
         <input id="fPagPersona" list="dlPagClients" value="${esc(persona)}" placeholder="Nombre del cliente" />
         <datalist id="dlPagClients">${clientsList}</datalist>
+      </div>
+      <div id="fPagQuickAmts" class="quick-chips" style="${owed > 0 ? "" : "display:none;"}">
+        ${owed > 0 ? `
+          <button type="button" class="quick-chip" data-action="set-payment-amount" data-amount="${owed}">Total ${fmtCOP(owed)}</button>
+          <button type="button" class="quick-chip" data-action="set-payment-amount" data-amount="${Math.round(owed / 2000) * 1000}">Mitad ${fmtCOP(Math.round(owed / 2000) * 1000)}</button>
+        ` : ""}
       </div>
       <div class="grid-2">
         <div class="field"><label>Monto pagado (COP)</label><input id="fPagMonto" type="number" min="0" step="500" value="${esc(montoSug)}" placeholder="Ej: 115000" /></div>
@@ -209,7 +237,7 @@ export function buildClientDetailModalHtml(state, nombre) {
       <div class="row" style="margin-bottom:14px;">
         ${(bal?.saldo || 0) > 0 ? `<button class="btn btn-wa grow" data-action="wa-debt" data-client="${esc(displayName)}">${ICO.wa} Cobrar</button>` : ""}
         ${(bal?.saldo || 0) > 0 ? `<button class="btn btn-green grow" data-action="open-payment" data-client="${esc(displayName)}" data-amount="${bal.saldo}" data-cycle="${esc(state.config.cicloActivo)}">${ICO.plus} Pagar</button>` : ""}
-        <button class="btn btn-soft" data-action="rename-client" data-client="${esc(displayName)}">${ICO.edit} Renombrar</button>
+        <button class="btn btn-soft" data-action="open-rename-client" data-client="${esc(displayName)}">${ICO.edit} Renombrar</button>
       </div>
 
       <div class="card" style="margin-bottom:14px;">
@@ -235,6 +263,66 @@ export function buildClientDetailModalHtml(state, nombre) {
           <strong style="color:var(--sage);">${fmtCOP(pg.monto)}</strong>
         </div>
       `).join("")}
+    `,
+  };
+}
+
+export function buildRenameClientModalHtml(oldName) {
+  return {
+    title: "Renombrar cliente",
+    html: `
+      <div class="field">
+        <label>Nuevo nombre para ${esc(oldName)}</label>
+        <input id="fRenameInput" value="${esc(oldName)}" />
+      </div>
+      <div class="row">
+        <button class="btn btn-soft grow" data-action="close-modal">Cancelar</button>
+        <button class="btn btn-primary grow" data-action="confirm-rename-client" data-client="${esc(oldName)}">Guardar nombre</button>
+      </div>
+    `,
+  };
+}
+
+export function buildNaturaChecklistModalHtml(state, cicloNombre, checkedKeys = []) {
+  const items = buildNaturaOrderChecklist(state, cicloNombre);
+  const checkedSet = new Set(checkedKeys);
+  const totalPts = items.reduce((a, x) => a + x.puntosTotal, 0);
+  const totalUds = items.reduce((a, x) => a + x.cantidad, 0);
+  const totalCosto = items.reduce((a, x) => a + x.costoTotal, 0);
+  const doneCount = items.filter((x) => checkedSet.has(x.key)).length;
+  const minPts = Number(state.config.minPuntos) || 70;
+
+  return {
+    title: `Montar en Natura · ${cicloNombre}`,
+    html: items.length === 0 ? `
+      <div class="empty-card">
+        <h3>Sin productos en ${esc(cicloNombre)}</h3>
+        <p>Agrega pedidos en este ciclo para ver la lista consolidada por código.</p>
+      </div>
+    ` : `
+      <div class="card" style="background:var(--surface-soft);">
+        <div class="fin-line"><span>Total puntos</span><strong style="color:${totalPts >= minPts ? "var(--sage)" : "var(--rose)"};">${totalPts} / ${minPts} pts</strong></div>
+        <div class="fin-line"><span>Códigos / Unidades</span><strong>${items.length} cód. · ${totalUds} uds</strong></div>
+        <div class="fin-line"><span>Mi costo estimado</span><strong>${fmtCOP(totalCosto)}</strong></div>
+        <div class="fin-line"><span>Avance en carrito Natura</span><strong>${doneCount} / ${items.length}</strong></div>
+      </div>
+
+      <button class="btn btn-dark btn-block" style="margin-bottom:12px;" data-action="copy-natura-checklist" data-cycle="${esc(cicloNombre)}">${ICO.file} Copiar lista de códigos</button>
+
+      <div class="card">
+        ${items.map((x) => {
+          const isDone = checkedSet.has(x.key);
+          return `
+            <label class="check-row ${isDone ? "done" : ""}">
+              <input type="checkbox" ${isDone ? "checked" : ""} data-change="toggle-natura-check" data-cycle="${esc(cicloNombre)}" data-key="${esc(x.key)}" />
+              <div class="grow">
+                <div class="item-title"><span class="code-tag">${esc(x.codigo)}</span><strong>${x.cantidad}x</strong> ${esc(x.producto)}</div>
+                <div class="item-meta">${x.puntosTotal} pts · ${esc(x.personas.join(", "))}</div>
+              </div>
+            </label>
+          `;
+        }).join("")}
+      </div>
     `,
   };
 }
@@ -271,7 +359,7 @@ export function buildStockModalHtml(state, editId = null, prefill = null) {
       <div class="grid-3">
         <div class="field"><label style="color:var(--sage);">Mi costo (bajo)</label><input id="fStkMay" type="number" min="0" value="${s.precioMayor || 0}" data-input="stock-price" /></div>
         <div class="field"><label style="color:var(--terracotta);">Intermedio</label><input id="fStkInt" type="number" min="0" value="${s.precioIntermedio || 0}" /></div>
-        <div class="field"><label>Revista</label><input id="fStkRev" type="number" min="0" value="${s.precioRevista || 0}" data-input="stock-price" /></div>
+        <div class="field"><label>Revista</label><input id="fStkRev" type="number" min="0" value="${s.precioRevista || 0}" data-input="stock-price-rev" /></div>
       </div>
       <div class="field"><label>Notas / Lote</label><input id="fStkNotas" value="${esc(s.notas || "")}" /></div>
       <div class="row">
@@ -286,6 +374,7 @@ export function buildSellStockModalHtml(state, stockId) {
   const s = state.stock.find((x) => x.id === stockId);
   if (!s) return null;
   const clientsList = getUniqueClients(state).map((n) => `<option value="${esc(n)}"></option>`).join("");
+  const topClients = getTopClients(state, 6);
   return {
     title: "Vender desde Stock",
     html: `
@@ -295,6 +384,10 @@ export function buildSellStockModalHtml(state, stockId) {
       </div>
       <div class="field">
         <label>¿A quién se lo vendes?</label>
+        ${topClients.length ? `
+          <div class="quick-chips">
+            ${topClients.map((n) => `<button type="button" class="quick-chip" data-action="pick-quick-client" data-target="fSellClient" data-client="${esc(n)}">${esc(n)}</button>`).join("")}
+          </div>` : ""}
         <input id="fSellClient" list="dlSellCli" placeholder="Nombre del cliente" />
         <datalist id="dlSellCli">${clientsList}</datalist>
       </div>
@@ -312,6 +405,32 @@ export function buildSellStockModalHtml(state, stockId) {
       <button class="btn btn-green btn-block" data-action="confirm-sell-stock" data-id="${esc(s.id)}">Confirmar venta y descontar stock</button>
     `,
   };
+}
+
+export function renderCatalogListHtml(state, ui) {
+  const q = ui.catSearch.trim().toLowerCase();
+  const list = q
+    ? state.catalogo.filter((c) => c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q) || (c.aroma || "").toLowerCase().includes(q))
+    : state.catalogo.slice(0, 40);
+  if (!list.length) return `<div class="empty-card"><h3>Sin resultados</h3><p>No se encontró ese código o producto.</p></div>`;
+  return list.slice(0, 50).map((c) => `
+    <div class="item-card" style="padding:10px 12px;">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;">
+        <div class="grow">
+          <div class="item-title" style="font-size:13.5px;"><span class="code-tag">${esc(c.codigo)}</span>${esc(c.nombre)} ${c.enPromo && c.vigente ? '<span class="badge badge-green">Promo</span>' : ""}</div>
+          <div class="item-meta">${c.puntos} pts · Costo ${fmtCOP(c.precioMayor)} → Interm. ${fmtCOP(c.precioIntermedio)} → Rev. ${fmtCOP(c.precioRevista)}</div>
+        </div>
+        <button class="btn btn-soft btn-sm" data-action="open-cat-item" data-code="${esc(c.codigo)}">${ICO.edit}</button>
+      </div>
+    </div>
+  `).join("");
+}
+
+export function buildRulesPreviewText(descPct, redondeo) {
+  const sampleRev = 50000;
+  const may = calcMayorFromRevista(sampleRev, descPct);
+  const inter = calcIntermedio(may, sampleRev, redondeo);
+  return `Ejemplo con Revista ${fmtCOP(sampleRev)}: Mi costo <strong>${fmtCOP(may)}</strong> (-${descPct}%) → Intermedio <strong>${fmtCOP(inter)}</strong>`;
 }
 
 export function buildSettingsModalHtml(state, ui, serverStatus) {
@@ -380,10 +499,6 @@ export function buildSettingsModalHtml(state, ui, serverStatus) {
       </div>
     `;
   } else if (t === "catalogo") {
-    const q = ui.catSearch.trim().toLowerCase();
-    const list = q
-      ? state.catalogo.filter((c) => c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q) || (c.aroma || "").toLowerCase().includes(q))
-      : state.catalogo.slice(0, 40);
     body += `
       <button class="btn btn-dark btn-block" style="margin-bottom:10px;" data-action="open-import-catalog">${ICO.file} Importar revista nueva (PDF o CSV)</button>
       <div class="row" style="margin-bottom:10px;">
@@ -393,17 +508,7 @@ export function buildSettingsModalHtml(state, ui, serverStatus) {
         </div>
         <button class="btn btn-primary btn-sm" data-action="open-cat-item">${ICO.plus} Nuevo</button>
       </div>
-      ${list.slice(0, 50).map((c) => `
-        <div class="item-card" style="padding:10px 12px;">
-          <div class="row" style="justify-content:space-between;align-items:flex-start;">
-            <div class="grow">
-              <div class="item-title" style="font-size:13.5px;"><span class="code-tag">${esc(c.codigo)}</span>${esc(c.nombre)} ${c.enPromo && c.vigente ? '<span class="badge badge-green">Promo</span>' : ""}</div>
-              <div class="item-meta">${c.puntos} pts · Costo ${fmtCOP(c.precioMayor)} → Interm. ${fmtCOP(c.precioIntermedio)} → Rev. ${fmtCOP(c.precioRevista)}</div>
-            </div>
-            <button class="btn btn-soft btn-sm" data-action="open-cat-item" data-code="${esc(c.codigo)}">${ICO.edit}</button>
-          </div>
-        </div>
-      `).join("")}
+      <div id="catListWrap">${renderCatalogListHtml(state, ui)}</div>
     `;
   } else if (t === "ciclos") {
     body += `
@@ -428,10 +533,15 @@ export function buildSettingsModalHtml(state, ui, serverStatus) {
     body += `
       <div class="grid-2">
         <div class="field"><label>Puntos mínimos</label><input id="rMinPts" type="number" value="${cfg.minPuntos}" /></div>
-        <div class="field"><label>% Desc. consultora</label><input id="rDescMay" type="number" value="${cfg.descMayorPct}" /></div>
+        <div class="field"><label>% Desc. consultora</label><input id="rDescMay" type="number" min="0" max="80" step="1" value="${cfg.descMayorPct}" data-input="rules-preview" /></div>
       </div>
+      <div id="rPricePreview" class="info-box">${buildRulesPreviewText(cfg.descMayorPct, cfg.redondeo)}</div>
+      <label class="check-inline">
+        <input id="rRecalcOrders" type="checkbox" checked />
+        <span>Recalcular también pedidos "En preparación" de ${esc(cfg.cicloActivo)}</span>
+      </label>
       <div class="grid-2">
-        <div class="field"><label>Redondeo Intermedio</label><input id="rRedond" type="number" step="500" value="${cfg.redondeo}" /></div>
+        <div class="field"><label>Redondeo Intermedio</label><input id="rRedond" type="number" step="500" value="${cfg.redondeo}" data-input="rules-preview" /></div>
         <div class="field"><label>Envío por defecto (COP)</label><input id="rEnvio" type="number" step="1000" value="${cfg.envioDefault}" /></div>
       </div>
       <div class="grid-3">
@@ -441,7 +551,7 @@ export function buildSettingsModalHtml(state, ui, serverStatus) {
       </div>
       <div class="field"><label>Nombre propietaria</label><input id="rProp" value="${esc(cfg.propietaria)}" /></div>
       <div class="field"><label>Datos de pago para WhatsApp (Nequi / Daviplata)</label><input id="rDatosPago" placeholder="Ej: Nequi 300 123 4567" value="${esc(cfg.datosPago || "")}" /></div>
-      <button class="btn btn-primary btn-block" data-action="save-rules">Guardar reglas</button>
+      <button class="btn btn-primary btn-block" data-action="save-rules">Guardar y actualizar precios</button>
     `;
   }
 

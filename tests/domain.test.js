@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildNaturaOrderChecklist,
   computeClientBalances,
   computeCycleMetrics,
   computeProductAlerts,
   computeStockStatus,
+  getTopClients,
+  groupOrdersByClient,
+  recalculatePricingForRules,
   resolveCanonicalClientName,
 } from "../src/metrics.js";
 import { mergeStates } from "../src/state.js";
@@ -135,7 +139,7 @@ describe("Domain calculations, normalization, and merge logic", () => {
   it("renders all 5 views without NaN or undefined leaks", () => {
     const st = makeSampleState();
     const ui = {
-      cycleView: "Ciclo 1/2027", pedSearch: "", pedType: "Todos",
+      cycleView: "Ciclo 1/2027", pedSearch: "", pedType: "Todos", pedGroup: "lista",
       cobroFilter: "debe", cobroSearch: "", stockFilter: "todos", stockSearch: "",
       alertaFilter: "prioritarias", alertaCat: "Todas", alertaSearch: "",
     };
@@ -145,5 +149,50 @@ describe("Domain calculations, normalization, and merge logic", () => {
       assert.equal(html.includes("NaN"), false);
       assert.equal(html.includes(">undefined<"), false);
     }
+    ui.pedGroup = "cliente";
+    assert.ok(viewPedidos(st, ui).includes("María López"));
+  });
+
+  it("recalculates catalog and active En preparación orders when consultant % changes", () => {
+    const st = makeSampleState();
+    st.pedidos.push({
+      id: "PED-PREP", ciclo: "Ciclo 1/2027", fecha: "2027-01-15", persona: "María López", tipo: "Cliente",
+      codigo: "147407", producto: "Crema Algodón", categoria: "Crema Corporal", aroma: "Algodón",
+      cantidad: 1, puntosUnit: 10, precioMayor: 39000, precioIntermedio: 46000, precioRevista: 52000,
+      estado: "En preparación", notas: "",
+    });
+    st.config.descMayorPct = 35;
+    const res = recalculatePricingForRules(st, { includeActiveOrders: true });
+    assert.equal(res.catalogUpdated, 1);
+    assert.equal(res.ordersUpdated, 1);
+    assert.equal(st.catalogo[0].precioMayor, 33800);
+    assert.equal(st.catalogo[0].precioIntermedio, 43000);
+    // Entregado order remains untouched while En preparación order updates
+    const delivered = st.pedidos.find((p) => p.id === "PED-1");
+    const prep = st.pedidos.find((p) => p.id === "PED-PREP");
+    assert.equal(delivered.precioMayor, 38000);
+    assert.equal(prep.precioMayor, 33800);
+    assert.equal(prep.precioIntermedio, 43000);
+  });
+
+  it("consolidates Natura checklist by code, groups orders by client, ranks top clients, and tracks avisado alerts", () => {
+    const st = makeSampleState();
+    const checklist = buildNaturaOrderChecklist(st, "Ciclo 1/2027");
+    assert.equal(checklist.length, 1);
+    assert.equal(checklist[0].cantidad, 8);
+    assert.equal(checklist[0].puntosTotal, 80);
+
+    const groups = groupOrdersByClient(st.pedidos.filter((p) => p.ciclo === "Ciclo 1/2027"));
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0].nombre, "María López");
+
+    const top = getTopClients(st, 5);
+    assert.deepEqual(top, ["María López"]);
+
+    const alertsBefore = computeProductAlerts(st, "2027-01-15");
+    assert.equal(alertsBefore[0].avisado, false);
+    st.alertasAvisadas = { "Ciclo 1/2027": [alertsBefore[0].alertKey] };
+    const alertsAfter = computeProductAlerts(st, "2027-01-15");
+    assert.equal(alertsAfter[0].avisado, true);
   });
 });

@@ -1,13 +1,15 @@
-import { apiCheckAuth, apiLogin, apiLogout, apiPullState, apiPushState } from "./api.js";
+import { apiCheckAuth, apiLogin, apiLogout, apiPullState, apiPushState, catalogFingerprint } from "./api.js";
 import { mergeCatalogCycle, parseCatalogCsv, parseNaturaPages } from "./catalog-parser.js";
 import { exportJSON, exportToExcel } from "./export.js";
 import {
+  buildNaturaOrderChecklist,
   computeClientBalances,
   computeProductAlerts,
   computeStockStatus,
   getCatalogByCode,
   getClientProfile,
   getCycleDate,
+  recalculatePricingForRules,
   resolveCanonicalClientName,
 } from "./metrics.js";
 import {
@@ -16,11 +18,15 @@ import {
   buildCycleModalHtml,
   buildEditPaymentModalHtml,
   buildImportCatalogModalHtml,
+  buildNaturaChecklistModalHtml,
   buildOrderModalHtml,
   buildPaymentModalHtml,
+  buildRenameClientModalHtml,
+  buildRulesPreviewText,
   buildSellStockModalHtml,
   buildSettingsModalHtml,
   buildStockModalHtml,
+  renderCatalogListHtml,
 } from "./modals.js";
 import { extractTextPagesFromPdfFile } from "./pdf-reader.js";
 import {
@@ -43,20 +49,35 @@ import {
   normalizeClientName,
   todayISO,
 } from "./utils.js";
-import { viewAlertas, viewCobros, viewInicio, viewPedidos, viewStock } from "./views.js";
+import {
+  renderAlertasListHtml,
+  renderCobrosListHtml,
+  renderPedidosListHtml,
+  renderStockListHtml,
+  viewAlertas,
+  viewCobros,
+  viewInicio,
+  viewPedidos,
+  viewStock,
+} from "./views.js";
+
+const NATURA_CHECK_KEY = "natura_alma_checklist_v1";
 
 let state = null;
 let currentTab = "inicio";
 let syncTimer = null;
 let isSyncing = false;
 let toastTimer = null;
+let toastActionFn = null;
 let importDraft = null;
+let pendingConfirmFn = null;
 
 const serverStatus = { available: false, configured: false, driveReady: false, authenticated: false };
 const ui = {
   cycleView: null,
   pedSearch: "",
   pedType: "Todos",
+  pedGroup: "lista",
   cobroFilter: "debe",
   cobroSearch: "",
   stockFilter: "todos",
@@ -78,13 +99,37 @@ function closeModal() {
   document.getElementById("modalBackdrop").classList.add("hidden");
 }
 
-function showToast(msg) {
+function openConfirmModal(title, message, confirmLabel, onConfirm) {
+  pendingConfirmFn = onConfirm;
+  openModal(title, `
+    <p style="margin:0 0 18px;color:var(--text-2);font-size:14.5px;line-height:1.5;">${esc(message)}</p>
+    <div class="row">
+      <button class="btn btn-soft grow" data-action="close-modal">Cancelar</button>
+      <button class="btn btn-danger grow" data-action="run-pending-confirm">${esc(confirmLabel)}</button>
+    </div>
+  `);
+}
+
+function showToast(msg, actionOpts = null) {
   const el = document.getElementById("toast");
-  if (!el) return;
-  el.textContent = msg;
+  const txt = document.getElementById("toastText");
+  const btn = document.getElementById("toastAction");
+  if (!el || !txt) return;
+  txt.textContent = msg;
+  if (actionOpts && btn) {
+    toastActionFn = actionOpts.onClick;
+    btn.textContent = actionOpts.label;
+    btn.classList.remove("hidden");
+  } else if (btn) {
+    toastActionFn = null;
+    btn.classList.add("hidden");
+  }
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  toastTimer = setTimeout(() => {
+    el.classList.add("hidden");
+    toastActionFn = null;
+  }, actionOpts ? 5500 : 2800);
 }
 
 function showAuthOverlay(msg = "") {
@@ -106,6 +151,23 @@ function showAuthOverlay(msg = "") {
 function hideAuthOverlay() {
   const ov = document.getElementById("authOverlay");
   if (ov) ov.classList.add("hidden");
+}
+
+function loadNaturaChecked(cycleName) {
+  try {
+    const all = JSON.parse(localStorage.getItem(NATURA_CHECK_KEY) || "{}");
+    return Array.isArray(all[cycleName]) ? all[cycleName] : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveNaturaChecked(cycleName, keys) {
+  try {
+    const all = JSON.parse(localStorage.getItem(NATURA_CHECK_KEY) || "{}");
+    all[cycleName] = keys;
+    localStorage.setItem(NATURA_CHECK_KEY, JSON.stringify(all));
+  } catch {}
 }
 
 function updateSyncPill(statusOverride) {
@@ -147,7 +209,7 @@ function updateSyncPill(statusOverride) {
   }
 }
 
-function renderBadges() {
+function renderBadges(cachedAlerts = null) {
   const balances = computeClientBalances(state);
   const debtors = balances.filter((c) => c.saldo > 0).length;
   const bCob = document.getElementById("badgeCobros");
@@ -159,7 +221,8 @@ function renderBadges() {
   bStk.style.display = stkAlerts > 0 ? "flex" : "none";
   bStk.textContent = stkAlerts;
 
-  const prioAlerts = computeProductAlerts(state).filter((a) => a.tipo === "prioritaria").length;
+  const alerts = cachedAlerts || computeProductAlerts(state);
+  const prioAlerts = alerts.filter((a) => !a.avisado && a.tipo === "prioritaria").length;
   const bAle = document.getElementById("badgeAlertas");
   bAle.style.display = prioAlerts > 0 ? "flex" : "none";
   bAle.textContent = prioAlerts > 99 ? "99+" : prioAlerts;
@@ -171,15 +234,17 @@ function renderAll() {
   const sub = document.getElementById("topCycleSub");
   if (sub) sub.textContent = `${state.config.cicloActivo} · ${state.catalogo.length} productos`;
   updateSyncPill();
-  renderBadges();
+
+  const cachedAlerts = computeProductAlerts(state);
+  renderBadges(cachedAlerts);
 
   const main = document.getElementById("mainView");
   if (!main) return;
-  if (currentTab === "inicio") main.innerHTML = viewInicio(state, ui);
+  if (currentTab === "inicio") main.innerHTML = viewInicio(state, ui, cachedAlerts);
   else if (currentTab === "pedidos") main.innerHTML = viewPedidos(state, ui);
   else if (currentTab === "cobros") main.innerHTML = viewCobros(state, ui);
   else if (currentTab === "stock") main.innerHTML = viewStock(state, ui);
-  else if (currentTab === "alertas") main.innerHTML = viewAlertas(state, ui);
+  else if (currentTab === "alertas") main.innerHTML = viewAlertas(state, ui, cachedAlerts);
 }
 
 function switchTab(tab) {
@@ -189,10 +254,10 @@ function switchTab(tab) {
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
-async function commitChange(toastMsg) {
+async function commitChange(toastMsg, toastAction = null) {
   await saveStateLocal(state);
   renderAll();
-  if (toastMsg) showToast(toastMsg);
+  if (toastMsg) showToast(toastMsg, toastAction);
   const cfg = getSyncCfg();
   if (serverStatus.available && serverStatus.authenticated && serverStatus.driveReady) {
     saveSyncCfg({ pendingSync: true });
@@ -240,7 +305,11 @@ async function pushToDrive(silent = false, options = {}) {
   isSyncing = true;
   updateSyncPill("syncing");
   try {
-    const { status, ok, json } = await apiPushState(state, options);
+    const cfg = getSyncCfg();
+    const currentFp = catalogFingerprint(state.catalogo);
+    const canOmitCatalog = !options.force && !options.sendFullCatalog && Boolean(cfg.lastCatalogFp) && cfg.lastCatalogFp === currentFp;
+
+    const { status, ok, json } = await apiPushState(state, { ...options, omitCatalog: canOmitCatalog });
     if (status === 401) {
       serverStatus.authenticated = false;
       isSyncing = false;
@@ -248,13 +317,17 @@ async function pushToDrive(silent = false, options = {}) {
       showAuthOverlay("Tu sesión expiró. Ingresa tu clave nuevamente.");
       return false;
     }
+    if (status === 409 && json.needsFullCatalog && !options.sendFullCatalog) {
+      isSyncing = false;
+      return await pushToDrive(silent, { ...options, sendFullCatalog: true });
+    }
     if (status === 409 && json.conflict && json.data && !options._retried) {
       state = mergeStates(state, json.data, json.rev);
       await saveStateLocal(state);
       ui.cycleView = state.config.cicloActivo;
       renderAll();
       isSyncing = false;
-      const retryOk = await pushToDrive(silent, { _retried: true });
+      const retryOk = await pushToDrive(silent, { _retried: true, sendFullCatalog: true });
       if (retryOk && !silent) showToast("Cambios combinados y guardados en Drive");
       return retryOk;
     }
@@ -264,7 +337,11 @@ async function pushToDrive(silent = false, options = {}) {
       await saveStateLocal(state);
     }
     isSyncing = false;
-    saveSyncCfg({ pendingSync: false, lastSync: json.savedAt || new Date().toISOString() });
+    saveSyncCfg({
+      pendingSync: false,
+      lastSync: json.savedAt || new Date().toISOString(),
+      lastCatalogFp: currentFp,
+    });
     updateSyncPill();
     if (!silent) showToast("Guardado en Google Drive");
     return true;
@@ -312,7 +389,7 @@ async function pullFromDrive(silent = false) {
     if (json.empty) {
       if (state.pedidos && state.pedidos.length > 0) {
         if (!silent) showToast("Hoja lista. Subiendo datos a Drive...");
-        return await pushToDrive(silent, { force: true });
+        return await pushToDrive(silent, { force: true, sendFullCatalog: true });
       }
       if (!silent) showToast("Hoja conectada. Carga tu respaldo inicial en Ajustes → Drive.");
       return true;
@@ -322,7 +399,11 @@ async function pullFromDrive(silent = false) {
       state.rev = json.rev || state.rev || 1;
       await saveStateLocal(state);
       ui.cycleView = state.config.cicloActivo;
-      saveSyncCfg({ pendingSync: false, lastSync: new Date().toISOString() });
+      saveSyncCfg({
+        pendingSync: false,
+        lastSync: new Date().toISOString(),
+        lastCatalogFp: catalogFingerprint(state.catalogo),
+      });
       renderAll();
       if (!silent) showToast("Actualizado desde Google Drive");
       return true;
@@ -343,7 +424,19 @@ function openWhatsApp(clientName, text) {
   window.open(`${base}?text=${encodeURIComponent(text)}`, "_blank");
 }
 
-function sendWhatsAppAlert(ds) {
+function markAlertNotified(alertKey, forceState = null) {
+  if (!alertKey) return;
+  const cyc = state.config.cicloActivo;
+  if (!state.alertasAvisadas || typeof state.alertasAvisadas !== "object") state.alertasAvisadas = {};
+  const list = Array.isArray(state.alertasAvisadas[cyc]) ? state.alertasAvisadas[cyc] : [];
+  const exists = list.includes(alertKey);
+  const shouldAdd = forceState === null ? !exists : Boolean(forceState);
+  if (shouldAdd && !exists) list.push(alertKey);
+  else if (!shouldAdd && exists) state.alertasAvisadas[cyc] = list.filter((k) => k !== alertKey);
+  if (shouldAdd) state.alertasAvisadas[cyc] = list;
+}
+
+async function sendWhatsAppAlert(ds) {
   const precioInter = Number(ds.inter) || 0;
   const precioRev = Number(ds.rev) || 0;
   const enPromo = ds.promo === "1";
@@ -359,6 +452,10 @@ function sendWhatsAppAlert(ds) {
   }
   msg += ` ¡Avísame si te lo aparto!`;
   openWhatsApp(ds.client, msg);
+  if (ds.alertKey) {
+    markAlertNotified(ds.alertKey, true);
+    await commitChange("Marcado como avisado");
+  }
 }
 
 function sendWhatsAppDebt(nombre) {
@@ -392,6 +489,25 @@ function sendWhatsAppReceipt(paymentId) {
   openWhatsApp(pg.persona, msg);
 }
 
+function applyCatalogItemToOrderForm(c) {
+  const ac = document.getElementById("fPedAcList");
+  if (ac) ac.style.display = "none";
+  const srch = document.getElementById("fPedSearch");
+  if (srch) srch.value = `${c.codigo} — ${c.nombre}`;
+  document.getElementById("fPedCodigo").value = c.codigo;
+  document.getElementById("fPedProducto").value = c.nombre;
+  document.getElementById("fPedCat").value = c.categoria || "Otros";
+  document.getElementById("fPedAroma").value = c.aroma || "";
+  document.getElementById("fPedPuntos").value = c.puntos || 0;
+  const rev = c.precioRevista || 0;
+  const may = rev > 0 ? calcMayorFromRevista(rev, state.config.descMayorPct) : (c.precioMayor || 0);
+  const inter = rev > 0 ? calcIntermedio(may, rev, state.config.redondeo) : (c.precioIntermedio || 0);
+  document.getElementById("fPedMayor").value = may;
+  document.getElementById("fPedInter").value = inter;
+  document.getElementById("fPedRev").value = rev;
+  updateOrderPreview();
+}
+
 function updateOrderPreview() {
   const qty = Number(document.getElementById("fPedQty")?.value) || 1;
   const pts = (Number(document.getElementById("fPedPuntos")?.value) || 0) * qty;
@@ -417,6 +533,63 @@ function openSettingsModal(subTab = "drive") {
 function openImportCatalogModal() {
   const m = buildImportCatalogModalHtml(state, importDraft);
   openModal(m.title, m.html);
+}
+
+function openNaturaChecklist(cicloNombre) {
+  const cyc = cicloNombre || ui.cycleView || state.config.cicloActivo;
+  const m = buildNaturaChecklistModalHtml(state, cyc, loadNaturaChecked(cyc));
+  openModal(m.title, m.html);
+}
+
+async function saveOrderFromModal(editId, keepAdding = false) {
+  const ciclo = document.getElementById("fPedCiclo").value;
+  const tipo = document.getElementById("fPedTipo").value;
+  const rawPersona = document.getElementById("fPedPersona").value.trim() || (tipo === "Propio Alma" ? state.config.propietaria : "");
+  const persona = tipo === "Propio Alma" ? normalizeClientName(rawPersona) : resolveCanonicalClientName(state, rawPersona);
+  const codigo = document.getElementById("fPedCodigo").value.trim();
+  const producto = document.getElementById("fPedProducto").value.trim();
+  if (!persona) return showToast("Escribe o selecciona la persona.");
+  if (!producto && !codigo) return showToast("Selecciona o escribe un producto.");
+
+  const rec = {
+    id: editId || genId("PED"),
+    ciclo,
+    fecha: getCycleDate(state, ciclo),
+    persona,
+    tipo,
+    codigo: codigo || "SIN-COD",
+    producto: producto || `Producto ${codigo}`,
+    categoria: document.getElementById("fPedCat").value || "Otros",
+    aroma: document.getElementById("fPedAroma").value || "",
+    cantidad: Math.max(1, parseInt(document.getElementById("fPedQty").value, 10) || 1),
+    puntosUnit: Math.max(0, parseInt(document.getElementById("fPedPuntos").value, 10) || 0),
+    precioMayor: Math.max(0, parseInt(document.getElementById("fPedMayor").value, 10) || 0),
+    precioIntermedio: Math.max(0, parseInt(document.getElementById("fPedInter").value, 10) || 0),
+    precioRevista: Math.max(0, parseInt(document.getElementById("fPedRev").value, 10) || 0),
+    estado: document.getElementById("fPedEstado").value,
+    notas: document.getElementById("fPedNotas").value.trim(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (editId) {
+    const idx = state.pedidos.findIndex((x) => x.id === editId);
+    if (idx >= 0) state.pedidos[idx] = rec;
+  } else {
+    state.pedidos.push(rec);
+  }
+  ui.cycleView = ciclo;
+
+  if (keepAdding) {
+    await commitChange(`Guardado (${rec.producto}). Agrega el siguiente de ${persona}`);
+    const m = buildOrderModalHtml(state, ui, null, { persona, ciclo, tipo });
+    openModal(m.title, m.html);
+    updateOrderPreview();
+    const srch = document.getElementById("fPedSearch");
+    if (srch) srch.focus();
+  } else {
+    closeModal();
+    await commitChange(editId ? "Pedido actualizado" : "Pedido guardado");
+  }
 }
 
 async function handleCatalogFileImport(file, kind) {
@@ -482,6 +655,13 @@ async function confirmCatalogImport() {
 async function handleAction(action, el) {
   const ds = el.dataset;
   switch (action) {
+    case "run-pending-confirm": {
+      const fn = pendingConfirmFn;
+      pendingConfirmFn = null;
+      closeModal();
+      if (fn) await fn();
+      return;
+    }
     case "switch-tab":
       switchTab(ds.tab);
       return;
@@ -494,8 +674,6 @@ async function handleAction(action, el) {
       switchTab("alertas");
       return;
     case "open-settings":
-      openSettingsModal(ds.sub || "drive");
-      return;
     case "settings-tab":
       openSettingsModal(ds.sub || "drive");
       return;
@@ -516,7 +694,7 @@ async function handleAction(action, el) {
       else showToast("Sesión cerrada");
       return;
     case "push-drive":
-      await pushToDrive(false);
+      await pushToDrive(false, { sendFullCatalog: true });
       return;
     case "pull-drive":
       await pullFromDrive(false);
@@ -533,6 +711,14 @@ async function handleAction(action, el) {
       ui.pedType = ds.filter;
       renderAll();
       return;
+    case "set-ped-group":
+      ui.pedGroup = ds.filter;
+      renderAll();
+      return;
+    case "toggle-ped-group":
+      ui.pedGroup = ui.pedGroup === "cliente" ? "lista" : "cliente";
+      renderAll();
+      return;
     case "set-cobro-filter":
       ui.cobroFilter = ds.filter;
       renderAll();
@@ -545,8 +731,60 @@ async function handleAction(action, el) {
       ui.alertaFilter = ds.filter;
       renderAll();
       return;
+    case "open-natura-checklist":
+      openNaturaChecklist(ds.cycle || ui.cycleView || state.config.cicloActivo);
+      return;
+    case "copy-natura-checklist": {
+      const cyc = ds.cycle || state.config.cicloActivo;
+      const items = buildNaturaOrderChecklist(state, cyc);
+      const totPts = items.reduce((a, x) => a + x.puntosTotal, 0);
+      const lines = [`Pedido Natura - ${cyc} (${totPts} pts)`];
+      items.forEach((x) => lines.push(`${x.codigo} x${x.cantidad} - ${x.producto} (${x.puntosTotal} pts)`));
+      try {
+        await navigator.clipboard.writeText(lines.join("\n"));
+        showToast("Lista copiada al portapapeles");
+      } catch {
+        showToast("No se pudo copiar automáticamente");
+      }
+      return;
+    }
+    case "mark-cycle-received": {
+      const cyc = ds.cycle || state.config.cicloActivo;
+      const now = new Date().toISOString();
+      let count = 0;
+      state.pedidos.forEach((p) => {
+        if (p.ciclo === cyc && (p.estado === "En preparación" || p.estado === "Pedido enviado")) {
+          p.estado = "Recibido";
+          p.updatedAt = now;
+          count += 1;
+        }
+      });
+      if (count > 0) await commitChange(`${count} producto(s) marcados como Recibidos`);
+      return;
+    }
+    case "mark-client-delivered": {
+      const cyc = ds.cycle || state.config.cicloActivo;
+      const cKey = clientKey(ds.client);
+      const now = new Date().toISOString();
+      let count = 0;
+      state.pedidos.forEach((p) => {
+        if (p.ciclo === cyc && clientKey(p.persona) === cKey && p.estado !== "Cancelado" && p.estado !== "Entregado") {
+          p.estado = "Entregado";
+          p.updatedAt = now;
+          count += 1;
+        }
+      });
+      if (count > 0) await commitChange(`Pedido de ${ds.client} marcado como Entregado`);
+      return;
+    }
     case "open-order": {
       const m = buildOrderModalHtml(state, ui, ds.id || null);
+      openModal(m.title, m.html);
+      updateOrderPreview();
+      return;
+    }
+    case "open-order-for-client": {
+      const m = buildOrderModalHtml(state, ui, null, { persona: ds.client, ciclo: ds.cycle || ui.cycleView });
       openModal(m.title, m.html);
       updateOrderPreview();
       return;
@@ -561,6 +799,41 @@ async function handleAction(action, el) {
       updateOrderPreview();
       return;
     }
+    case "pick-quick-client": {
+      const inp = document.getElementById(ds.target);
+      if (inp) inp.value = ds.client;
+      el.parentElement?.querySelectorAll(".quick-chip").forEach((b) => b.classList.toggle("active", b === el));
+      return;
+    }
+    case "pick-payment-client": {
+      const inp = document.getElementById("fPagPersona");
+      if (inp) inp.value = ds.client;
+      el.parentElement?.querySelectorAll(".quick-chip").forEach((b) => b.classList.toggle("active", b === el));
+      const bal = computeClientBalances(state).find((c) => clientKey(c.nombre) === clientKey(ds.client));
+      const owed = bal?.saldo || 0;
+      const amtInp = document.getElementById("fPagMonto");
+      if (amtInp && owed > 0) amtInp.value = owed;
+      const box = document.getElementById("fPagQuickAmts");
+      if (box) {
+        if (owed > 0) {
+          const half = Math.round(owed / 2000) * 1000;
+          box.style.display = "flex";
+          box.innerHTML = `
+            <button type="button" class="quick-chip" data-action="set-payment-amount" data-amount="${owed}">Total ${fmtCOP(owed)}</button>
+            <button type="button" class="quick-chip" data-action="set-payment-amount" data-amount="${half}">Mitad ${fmtCOP(half)}</button>
+          `;
+        } else {
+          box.style.display = "none";
+          box.innerHTML = "";
+        }
+      }
+      return;
+    }
+    case "set-payment-amount": {
+      const amtInp = document.getElementById("fPagMonto");
+      if (amtInp) amtInp.value = ds.amount;
+      return;
+    }
     case "step-input": {
       const inp = document.getElementById(ds.target);
       if (inp) {
@@ -571,63 +844,15 @@ async function handleAction(action, el) {
     }
     case "pick-order-cat": {
       const c = getCatalogByCode(state, ds.code);
-      if (!c) return;
-      document.getElementById("fPedAcList").style.display = "none";
-      document.getElementById("fPedSearch").value = `${c.codigo} — ${c.nombre}`;
-      document.getElementById("fPedCodigo").value = c.codigo;
-      document.getElementById("fPedProducto").value = c.nombre;
-      document.getElementById("fPedCat").value = c.categoria || "Otros";
-      document.getElementById("fPedAroma").value = c.aroma || "";
-      document.getElementById("fPedPuntos").value = c.puntos || 0;
-      const rev = c.precioRevista || 0;
-      const may = c.precioMayor || calcMayorFromRevista(rev, state.config.descMayorPct);
-      const inter = c.precioIntermedio || calcIntermedio(may, rev, state.config.redondeo);
-      document.getElementById("fPedMayor").value = may;
-      document.getElementById("fPedInter").value = inter;
-      document.getElementById("fPedRev").value = rev;
-      updateOrderPreview();
+      if (c) applyCatalogItemToOrderForm(c);
       return;
     }
-    case "save-order": {
-      const editId = ds.id || "";
-      const ciclo = document.getElementById("fPedCiclo").value;
-      const tipo = document.getElementById("fPedTipo").value;
-      const rawPersona = document.getElementById("fPedPersona").value.trim() || (tipo === "Propio Alma" ? state.config.propietaria : "");
-      const persona = tipo === "Propio Alma" ? normalizeClientName(rawPersona) : resolveCanonicalClientName(state, rawPersona);
-      const codigo = document.getElementById("fPedCodigo").value.trim();
-      const producto = document.getElementById("fPedProducto").value.trim();
-      if (!persona) return showToast("Escribe el nombre de la persona.");
-      if (!producto && !codigo) return showToast("Selecciona o escribe un producto.");
-      const rec = {
-        id: editId || genId("PED"),
-        ciclo,
-        fecha: getCycleDate(state, ciclo),
-        persona,
-        tipo,
-        codigo: codigo || "SIN-COD",
-        producto: producto || `Producto ${codigo}`,
-        categoria: document.getElementById("fPedCat").value || "Otros",
-        aroma: document.getElementById("fPedAroma").value || "",
-        cantidad: Math.max(1, parseInt(document.getElementById("fPedQty").value, 10) || 1),
-        puntosUnit: Math.max(0, parseInt(document.getElementById("fPedPuntos").value, 10) || 0),
-        precioMayor: Math.max(0, parseInt(document.getElementById("fPedMayor").value, 10) || 0),
-        precioIntermedio: Math.max(0, parseInt(document.getElementById("fPedInter").value, 10) || 0),
-        precioRevista: Math.max(0, parseInt(document.getElementById("fPedRev").value, 10) || 0),
-        estado: document.getElementById("fPedEstado").value,
-        notas: document.getElementById("fPedNotas").value.trim(),
-        updatedAt: new Date().toISOString(),
-      };
-      if (editId) {
-        const idx = state.pedidos.findIndex((x) => x.id === editId);
-        if (idx >= 0) state.pedidos[idx] = rec;
-      } else {
-        state.pedidos.push(rec);
-      }
-      ui.cycleView = ciclo;
-      closeModal();
-      await commitChange(editId ? "Pedido actualizado" : "Pedido guardado");
+    case "save-order":
+      await saveOrderFromModal(ds.id || "", false);
       return;
-    }
+    case "save-order-next":
+      await saveOrderFromModal("", true);
+      return;
     case "cycle-order-status": {
       const p = state.pedidos.find((x) => x.id === ds.id);
       if (!p) return;
@@ -656,13 +881,22 @@ async function handleAction(action, el) {
       openModal(m.title, m.html);
       return;
     }
-    case "delete-order":
-      if (!confirm("¿Eliminar este pedido?")) return;
+    case "delete-order": {
+      const removed = state.pedidos.find((x) => x.id === ds.id);
+      if (!removed) return;
       recordDeletion(state, ds.id);
       state.pedidos = state.pedidos.filter((x) => x.id !== ds.id);
       if (ds.fromModal === "1") closeModal();
-      await commitChange("Pedido eliminado");
+      await commitChange("Pedido eliminado", {
+        label: "Deshacer",
+        onClick: async () => {
+          state._deletedIds = (state._deletedIds || []).filter((x) => x !== removed.id);
+          state.pedidos.push(removed);
+          await commitChange("Pedido restaurado");
+        },
+      });
       return;
+    }
     case "open-payment": {
       const m = buildPaymentModalHtml(state, ds.client || "", ds.amount || "", ds.cycle || "");
       openModal(m.title, m.html);
@@ -695,16 +929,28 @@ async function handleAction(action, el) {
         state.pagos.push(rec);
       }
       closeModal();
-      await commitChange(editId ? "Pago actualizado" : `Pago de ${fmtCOP(monto)} registrado`);
+      await commitChange(
+        editId ? "Pago actualizado" : `Pago de ${fmtCOP(monto)} registrado`,
+        { label: "Comprobante", onClick: () => sendWhatsAppReceipt(rec.id) }
+      );
       return;
     }
-    case "delete-payment":
-      if (!confirm("¿Eliminar este pago?")) return;
+    case "delete-payment": {
+      const removed = state.pagos.find((x) => x.id === ds.id);
+      if (!removed) return;
       recordDeletion(state, ds.id);
       state.pagos = state.pagos.filter((x) => x.id !== ds.id);
       if (ds.fromModal === "1") closeModal();
-      await commitChange("Pago eliminado");
+      await commitChange("Pago eliminado", {
+        label: "Deshacer",
+        onClick: async () => {
+          state._deletedIds = (state._deletedIds || []).filter((x) => x !== removed.id);
+          state.pagos.push(removed);
+          await commitChange("Pago restaurado");
+        },
+      });
       return;
+    }
     case "open-client": {
       const m = buildClientDetailModalHtml(state, ds.client);
       openModal(m.title, m.html);
@@ -727,10 +973,18 @@ async function handleAction(action, el) {
       await commitChange("Teléfono guardado");
       return;
     }
-    case "rename-client": {
+    case "open-rename-client": {
+      const m = buildRenameClientModalHtml(ds.client);
+      openModal(m.title, m.html);
+      return;
+    }
+    case "confirm-rename-client": {
       const oldName = ds.client;
-      const newName = prompt("Nuevo nombre para este cliente:", oldName);
-      if (!newName || !newName.trim() || normalizeClientName(newName) === oldName) return;
+      const newName = (document.getElementById("fRenameInput")?.value || "").trim();
+      if (!newName || normalizeClientName(newName) === oldName) {
+        closeModal();
+        return;
+      }
       const clean = normalizeClientName(newName);
       const oldKey = clientKey(oldName);
       const now = new Date().toISOString();
@@ -748,7 +1002,11 @@ async function handleAction(action, el) {
       sendWhatsAppReceipt(ds.id);
       return;
     case "wa-alert":
-      sendWhatsAppAlert(ds);
+      await sendWhatsAppAlert(ds);
+      return;
+    case "toggle-alert-notified":
+      markAlertNotified(ds.alertKey, null);
+      await commitChange("Estado de alerta actualizado");
       return;
     case "open-stock": {
       const m = buildStockModalHtml(state, ds.id || null);
@@ -764,9 +1022,12 @@ async function handleAction(action, el) {
       document.getElementById("fStkLinea").value = c.linea || "Natura";
       document.getElementById("fStkCat").value = c.categoria || "Otros";
       document.getElementById("fStkAroma").value = c.aroma || "";
-      document.getElementById("fStkMay").value = c.precioMayor || 0;
-      document.getElementById("fStkInt").value = c.precioIntermedio || 0;
-      document.getElementById("fStkRev").value = c.precioRevista || 0;
+      const rev = c.precioRevista || 0;
+      const may = rev > 0 ? calcMayorFromRevista(rev, state.config.descMayorPct) : (c.precioMayor || 0);
+      const inter = rev > 0 ? calcIntermedio(may, rev, state.config.redondeo) : (c.precioIntermedio || 0);
+      document.getElementById("fStkMay").value = may;
+      document.getElementById("fStkInt").value = inter;
+      document.getElementById("fStkRev").value = rev;
       return;
     }
     case "save-stock": {
@@ -798,13 +1059,22 @@ async function handleAction(action, el) {
       await commitChange(editId ? "Stock actualizado" : "Producto agregado al stock");
       return;
     }
-    case "delete-stock":
-      if (!confirm("¿Eliminar este producto del stock?")) return;
+    case "delete-stock": {
+      const removed = state.stock.find((x) => x.id === ds.id);
+      if (!removed) return;
       recordDeletion(state, ds.id);
       state.stock = state.stock.filter((x) => x.id !== ds.id);
       if (ds.fromModal === "1") closeModal();
-      await commitChange("Eliminado del stock");
+      await commitChange("Eliminado del stock", {
+        label: "Deshacer",
+        onClick: async () => {
+          state._deletedIds = (state._deletedIds || []).filter((x) => x !== removed.id);
+          state.stock.unshift(removed);
+          await commitChange("Producto restaurado");
+        },
+      });
       return;
+    }
     case "open-sell-stock": {
       const m = buildSellStockModalHtml(state, ds.id);
       if (m) openModal(m.title, m.html);
@@ -842,9 +1112,11 @@ async function handleAction(action, el) {
         notas: "Vendido desde Stock en casa",
         updatedAt: now,
       });
+      let paymentId = null;
       if (paid && price > 0) {
+        paymentId = genId("PAG");
         state.pagos.push({
-          id: genId("PAG"),
+          id: paymentId,
           fecha: todayISO(),
           ciclo: cyc,
           persona: cliente,
@@ -855,7 +1127,10 @@ async function handleAction(action, el) {
         });
       }
       closeModal();
-      await commitChange(`Venta registrada y stock descontado (-${qty})`);
+      await commitChange(
+        `Venta registrada y stock descontado (-${qty})`,
+        paymentId ? { label: "Comprobante", onClick: () => sendWhatsAppReceipt(paymentId) } : null
+      );
       return;
     }
     case "open-import-catalog":
@@ -900,11 +1175,17 @@ async function handleAction(action, el) {
       return;
     }
     case "delete-cat-item":
-      if (!confirm(`¿Eliminar el código ${ds.code} del catálogo?`)) return;
-      recordDeletion(state, ds.code);
-      state.catalogo = state.catalogo.filter((x) => x.codigo !== ds.code);
-      await commitChange("Producto eliminado");
-      openSettingsModal("catalogo");
+      openConfirmModal(
+        "Eliminar del catálogo",
+        `¿Seguro que deseas eliminar el código ${ds.code} del catálogo?`,
+        "Eliminar",
+        async () => {
+          recordDeletion(state, ds.code);
+          state.catalogo = state.catalogo.filter((x) => x.codigo !== ds.code);
+          await commitChange("Producto eliminado");
+          openSettingsModal("catalogo");
+        }
+      );
       return;
     case "open-cycle": {
       const m = buildCycleModalHtml(state, ds.cycle || null);
@@ -951,7 +1232,9 @@ async function handleAction(action, el) {
       await commitChange(`Ciclo activo: ${ds.cycle}`);
       openSettingsModal("ciclos");
       return;
-    case "save-rules":
+    case "save-rules": {
+      const prevDesc = state.config.descMayorPct;
+      const prevRed = state.config.redondeo;
       state.config.minPuntos = Math.max(1, parseInt(document.getElementById("rMinPts").value, 10) || 70);
       state.config.descMayorPct = Math.max(0, Math.min(80, Number(document.getElementById("rDescMay").value) || 25));
       state.config.redondeo = Math.max(0, parseInt(document.getElementById("rRedond").value, 10) || 1000);
@@ -961,34 +1244,69 @@ async function handleAction(action, el) {
       state.config.diasProximo = Math.max(1, parseInt(document.getElementById("rProx").value, 10) || 90);
       state.config.propietaria = document.getElementById("rProp").value.trim() || "Alma";
       state.config.datosPago = (document.getElementById("rDatosPago")?.value || "").trim();
+
+      const includeActiveOrders = Boolean(document.getElementById("rRecalcOrders")?.checked);
+      const pricingChanged = prevDesc !== state.config.descMayorPct || prevRed !== state.config.redondeo || includeActiveOrders;
+      let msg = "Reglas actualizadas";
+      if (pricingChanged) {
+        const res = recalculatePricingForRules(state, { includeActiveOrders });
+        msg = `Descuento ${state.config.descMayorPct}% aplicado · ${res.catalogUpdated} precios actualizados` +
+          (res.ordersUpdated > 0 ? ` (+${res.ordersUpdated} pedidos)` : "");
+      }
       closeModal();
-      await commitChange("Reglas actualizadas");
+      await commitChange(msg);
       return;
+    }
   }
 }
 
 function handleInput(kind, el) {
   switch (kind) {
-    case "ped-search":
+    case "ped-search": {
       ui.pedSearch = el.value;
-      renderAll();
+      const wrap = document.getElementById("pedListWrap");
+      if (wrap) wrap.innerHTML = renderPedidosListHtml(state, ui);
       return;
-    case "cobro-search":
+    }
+    case "cobro-search": {
       ui.cobroSearch = el.value;
-      renderAll();
+      const wrap = document.getElementById("cobroListWrap");
+      if (wrap) wrap.innerHTML = renderCobrosListHtml(state, ui);
       return;
-    case "stock-search":
+    }
+    case "stock-search": {
       ui.stockSearch = el.value;
-      renderAll();
+      const wrap = document.getElementById("stockListWrap");
+      if (wrap) wrap.innerHTML = renderStockListHtml(state, ui);
       return;
-    case "alerta-search":
+    }
+    case "alerta-search": {
       ui.alertaSearch = el.value;
-      renderAll();
+      const wrap = document.getElementById("alertaListWrap");
+      if (wrap) wrap.innerHTML = renderAlertasListHtml(state, ui);
       return;
-    case "cat-search":
+    }
+    case "cat-search": {
       ui.catSearch = el.value;
-      openSettingsModal("catalogo");
+      const wrap = document.getElementById("catListWrap");
+      if (wrap) wrap.innerHTML = renderCatalogListHtml(state, ui);
       return;
+    }
+    case "rules-preview": {
+      const desc = Math.max(0, Math.min(80, Number(document.getElementById("rDescMay")?.value) || 0));
+      const red = Math.max(0, parseInt(document.getElementById("rRedond")?.value, 10) || 1000);
+      const box = document.getElementById("rPricePreview");
+      if (box) box.innerHTML = buildRulesPreviewText(desc, red);
+      return;
+    }
+    case "order-code-lookup": {
+      const code = el.value.trim();
+      if (code.length >= 4) {
+        const hit = getCatalogByCode(state, code);
+        if (hit) applyCatalogItemToOrderForm(hit);
+      }
+      return;
+    }
     case "order-preview":
       updateOrderPreview();
       return;
@@ -996,6 +1314,16 @@ function handleInput(kind, el) {
       const may = Number(document.getElementById("fPedMayor").value) || 0;
       const rev = Number(document.getElementById("fPedRev").value) || 0;
       if (rev > 0) document.getElementById("fPedInter").value = calcIntermedio(may, rev, state.config.redondeo);
+      updateOrderPreview();
+      return;
+    }
+    case "order-price-rev": {
+      const rev = Number(document.getElementById("fPedRev").value) || 0;
+      if (rev > 0) {
+        const may = calcMayorFromRevista(rev, state.config.descMayorPct);
+        document.getElementById("fPedMayor").value = may;
+        document.getElementById("fPedInter").value = calcIntermedio(may, rev, state.config.redondeo);
+      }
       updateOrderPreview();
       return;
     }
@@ -1007,12 +1335,17 @@ function handleInput(kind, el) {
         c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q) || (c.aroma || "").toLowerCase().includes(q)
       ).slice(0, 12);
       if (!hits.length) { box.style.display = "none"; return; }
-      box.innerHTML = hits.map((c) => `
+      box.innerHTML = hits.map((c) => {
+        const rev = c.precioRevista || 0;
+        const may = rev > 0 ? calcMayorFromRevista(rev, state.config.descMayorPct) : (c.precioMayor || 0);
+        const inter = rev > 0 ? calcIntermedio(may, rev, state.config.redondeo) : (c.precioIntermedio || 0);
+        return `
         <div class="ac-item" data-action="pick-order-cat" data-code="${esc(c.codigo)}">
           <div class="ac-name">${esc(c.codigo)} · ${esc(c.nombre)} ${c.enPromo && c.vigente ? '<span class="badge badge-green">Promo</span>' : ""}</div>
-          <div class="ac-sub">${c.puntos} pts · Costo ${fmtCOP(c.precioMayor)} → Interm. ${fmtCOP(c.precioIntermedio)} → Rev. ${fmtCOP(c.precioRevista)}</div>
+          <div class="ac-sub">${c.puntos} pts · Costo ${fmtCOP(may)} → Interm. ${fmtCOP(inter)} → Rev. ${fmtCOP(rev)}</div>
         </div>
-      `).join("");
+      `;
+      }).join("");
       box.style.display = "block";
       return;
     }
@@ -1022,12 +1355,17 @@ function handleInput(kind, el) {
       if (q.length < 2) { box.style.display = "none"; return; }
       const hits = state.catalogo.filter((c) => c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q)).slice(0, 10);
       if (!hits.length) { box.style.display = "none"; return; }
-      box.innerHTML = hits.map((c) => `
+      box.innerHTML = hits.map((c) => {
+        const rev = c.precioRevista || 0;
+        const may = rev > 0 ? calcMayorFromRevista(rev, state.config.descMayorPct) : (c.precioMayor || 0);
+        const inter = rev > 0 ? calcIntermedio(may, rev, state.config.redondeo) : (c.precioIntermedio || 0);
+        return `
         <div class="ac-item" data-action="pick-stock-cat" data-code="${esc(c.codigo)}">
           <div class="ac-name">${esc(c.codigo)} · ${esc(c.nombre)}</div>
-          <div class="ac-sub">Costo ${fmtCOP(c.precioMayor)} → Interm. ${fmtCOP(c.precioIntermedio)} → Rev. ${fmtCOP(c.precioRevista)}</div>
+          <div class="ac-sub">Costo ${fmtCOP(may)} → Interm. ${fmtCOP(inter)} → Rev. ${fmtCOP(rev)}</div>
         </div>
-      `).join("");
+      `;
+      }).join("");
       box.style.display = "block";
       return;
     }
@@ -1035,6 +1373,15 @@ function handleInput(kind, el) {
       const may = Number(document.getElementById("fStkMay").value) || 0;
       const rev = Number(document.getElementById("fStkRev").value) || 0;
       if (rev > 0) document.getElementById("fStkInt").value = calcIntermedio(may, rev, state.config.redondeo);
+      return;
+    }
+    case "stock-price-rev": {
+      const rev = Number(document.getElementById("fStkRev").value) || 0;
+      if (rev > 0) {
+        const may = calcMayorFromRevista(rev, state.config.descMayorPct);
+        document.getElementById("fStkMay").value = may;
+        document.getElementById("fStkInt").value = calcIntermedio(may, rev, state.config.redondeo);
+      }
       return;
     }
     case "cat-price-rev": {
@@ -1078,24 +1425,39 @@ async function handleChange(kind, el) {
       showToast(autoSync ? "Auto-guardado activado" : "Modo manual activado");
       return;
     }
+    case "toggle-natura-check": {
+      const cyc = el.dataset.cycle;
+      const key = el.dataset.key;
+      const current = new Set(loadNaturaChecked(cyc));
+      if (el.checked) current.add(key);
+      else current.delete(key);
+      saveNaturaChecked(cyc, Array.from(current));
+      openNaturaChecklist(cyc);
+      return;
+    }
     case "import-json": {
       const file = el.files && el.files[0];
       if (!file) return;
       try {
         const parsed = JSON.parse(await file.text());
         if (!parsed.pedidos || !parsed.catalogo) throw new Error("Archivo inválido");
-        if (!confirm("¿Reemplazar los datos actuales con este respaldo?")) return;
-        state = ensureStateDefaults(parsed);
-        ui.cycleView = state.config.cicloActivo;
-        closeModal();
-        await saveStateLocal(state);
-        renderAll();
-        if (serverStatus.available && serverStatus.authenticated && serverStatus.driveReady && navigator.onLine) {
-          showToast("Respaldo cargado. Subiendo a Google Drive...");
-          await pushToDrive(false, { force: true });
-        } else {
-          showToast("Respaldo restaurado localmente");
-        }
+        openConfirmModal(
+          "Restaurar respaldo",
+          `Se cargarán ${parsed.pedidos.length} pedidos y ${parsed.catalogo.length} productos reemplazando los datos actuales.`,
+          "Restaurar",
+          async () => {
+            state = ensureStateDefaults(parsed);
+            ui.cycleView = state.config.cicloActivo;
+            await saveStateLocal(state);
+            renderAll();
+            if (serverStatus.available && serverStatus.authenticated && serverStatus.driveReady && navigator.onLine) {
+              showToast("Respaldo cargado. Subiendo a Google Drive...");
+              await pushToDrive(false, { force: true, sendFullCatalog: true });
+            } else {
+              showToast("Respaldo restaurado localmente");
+            }
+          }
+        );
       } catch (err) {
         showToast("Error al importar: " + err.message);
       }
@@ -1112,6 +1474,13 @@ async function handleChange(kind, el) {
 
 function bindEvents() {
   document.addEventListener("click", (e) => {
+    if (e.target.id === "toastAction" && typeof toastActionFn === "function") {
+      const fn = toastActionFn;
+      toastActionFn = null;
+      document.getElementById("toast")?.classList.add("hidden");
+      fn();
+      return;
+    }
     if (e.target.id === "modalBackdrop") {
       closeModal();
       return;

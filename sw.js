@@ -1,4 +1,4 @@
-const CACHE_NAME = "natura-alma-v7";
+const CACHE_NAME = "natura-alma-v8";
 const ASSETS = [
   "./",
   "./index.html",

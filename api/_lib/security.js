@@ -143,9 +143,11 @@ export async function readValidatedJsonBody(request) {
   }
 }
 
-export function validateStateSchema(data) {
+export function validateStateSchema(data, options = {}) {
   if (!data || typeof data !== "object") return "Objeto de estado faltante.";
-  const requiredArrays = ["pedidos", "pagos", "stock", "ciclos", "catalogo"];
+  const requiredArrays = options.catalogOmitted
+    ? ["pedidos", "pagos", "stock", "ciclos"]
+    : ["pedidos", "pagos", "stock", "ciclos", "catalogo"];
   for (const key of requiredArrays) {
     if (!Array.isArray(data[key])) return `El campo '${key}' debe ser una lista.`;
   }

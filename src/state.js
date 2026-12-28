@@ -8,11 +8,11 @@ const STORE_NAME = "kv";
 export function getSyncCfg() {
   try {
     return Object.assign(
-      { autoSync: true, lastSync: "", pendingSync: false, spreadsheetTitle: "", hadSession: false },
+      { autoSync: true, lastSync: "", pendingSync: false, spreadsheetTitle: "", hadSession: false, lastCatalogFp: "" },
       JSON.parse(localStorage.getItem(SYNC_KEY) || "{}")
     );
   } catch {
-    return { autoSync: true, lastSync: "", pendingSync: false, spreadsheetTitle: "", hadSession: false };
+    return { autoSync: true, lastSync: "", pendingSync: false, spreadsheetTitle: "", hadSession: false, lastCatalogFp: "" };
   }
 }
 
@@ -28,6 +28,7 @@ export function ensureStateDefaults(obj) {
   if (!obj || typeof obj !== "object") return obj;
   if (!Array.isArray(obj.clientes)) obj.clientes = [];
   if (!Array.isArray(obj._deletedIds)) obj._deletedIds = [];
+  if (!obj.alertasAvisadas || typeof obj.alertasAvisadas !== "object") obj.alertasAvisadas = {};
   if (obj.rev == null) obj.rev = 0;
   if (obj.config && obj.config.datosPago == null) obj.config.datosPago = "";
   return obj;
@@ -63,6 +64,11 @@ export function mergeStates(local, remote, serverRev) {
   const l = ensureStateDefaults(local);
   const r = ensureStateDefaults(remote);
   const deletedSet = new Set([...(r._deletedIds || []), ...(l._deletedIds || [])]);
+  const mergedAvisadas = {};
+  const allCycles = new Set([...Object.keys(r.alertasAvisadas || {}), ...Object.keys(l.alertasAvisadas || {})]);
+  for (const cyc of allCycles) {
+    mergedAvisadas[cyc] = Array.from(new Set([...(r.alertasAvisadas?.[cyc] || []), ...(l.alertasAvisadas?.[cyc] || [])]));
+  }
   return {
     ...r,
     ...l,
@@ -74,6 +80,7 @@ export function mergeStates(local, remote, serverRev) {
     ciclos: mergeByKey(l.ciclos, r.ciclos, (x) => x.nombre, deletedSet),
     clientes: mergeByKey(l.clientes, r.clientes, (x) => clientKey(x.nombre), deletedSet),
     catalogo: mergeByKey(l.catalogo, r.catalogo, (x) => x.codigo, deletedSet),
+    alertasAvisadas: mergedAvisadas,
     _deletedIds: Array.from(deletedSet).slice(-250),
   };
 }

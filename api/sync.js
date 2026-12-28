@@ -68,7 +68,8 @@ export async function POST(request) {
     if (!parsed.ok) return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
 
     const payload = parsed.body?.data;
-    const validationError = validateStateSchema(payload);
+    const catalogOmitted = Boolean(parsed.body?.catalogOmitted);
+    const validationError = validateStateSchema(payload, { catalogOmitted });
     if (validationError) {
       return jsonResponse({ ok: false, error: validationError }, 400);
     }
@@ -76,7 +77,10 @@ export async function POST(request) {
     const expectedRev = parsed.body?.expectedRev;
     const force = Boolean(parsed.body?.force);
 
-    const result = await saveStateToGoogleSheets(payload, { expectedRev, force });
+    const result = await saveStateToGoogleSheets(payload, { expectedRev, force, catalogOmitted });
+    if (result.needsFullCatalog) {
+      return jsonResponse({ ok: false, needsFullCatalog: true, error: "Se requiere el catálogo completo en la primera sincronización." }, 409);
+    }
     if (result.conflict) {
       return jsonResponse({
         ok: false,

@@ -197,6 +197,19 @@ describe("Google Sheets JWT, atomic writes, and 409 optimistic locking", () => {
       const bConflict = await rConflict.json();
       assert.equal(bConflict.conflict, true);
       assert.equal(bConflict.rev, 2);
+
+      // Lightweight sync with catalogOmitted: true preserves existing server catalog
+      const lightSample = { ...sample, catalogo: undefined };
+      const rLight = await syncRoute.POST(new Request(`${ORIGIN}/api/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie, Origin: ORIGIN, Host: "natura-alma.vercel.app" },
+        body: JSON.stringify({ data: lightSample, expectedRev: 2, catalogOmitted: true }),
+      }));
+      assert.equal(rLight.status, 200);
+      const bLight = await rLight.json();
+      assert.equal(bLight.rev, 3);
+      assert.equal(bLight.catalogSynced, false);
+      assert.equal(bLight.counts.catalogo, 1);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -213,12 +226,16 @@ describe("Frontend CSP & zero inline script handlers", () => {
     assert.equal(scriptDirective.includes("unsafe-eval"), false);
   });
 
-  it("contains zero inline event handler attributes across HTML and view/modal templates", () => {
+  it("contains zero inline event handler attributes and zero native confirm/prompt dialogs", () => {
     const files = ["index.html", "src/views.js", "src/modals.js", "src/main.js"];
     const inlineHandlerRe = /\bon(click|input|change|submit|keyup|keydown)=["']/i;
+    const nativeDialogRe = /\b(confirm|prompt)\s*\(/;
     for (const rel of files) {
       const txt = fs.readFileSync(path.join(rootDir, rel), "utf8");
       assert.equal(inlineHandlerRe.test(txt), false, `Inline handler found in ${rel}`);
+      if (rel.startsWith("src/")) {
+        assert.equal(nativeDialogRe.test(txt), false, `Native confirm/prompt found in ${rel}`);
+      }
     }
   });
 });

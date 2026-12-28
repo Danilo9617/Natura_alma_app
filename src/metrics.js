@@ -57,6 +57,125 @@ export function getUniqueClients(state) {
   return Array.from(map.values()).sort((a, b) => a.localeCompare(b, "es"));
 }
 
+export function getTopClients(state, limit = 8) {
+  const stats = new Map();
+  const activeCyc = state.config.cicloActivo;
+  (state.pedidos || []).forEach((p) => {
+    if (p.tipo === "Propio Alma" || p.estado === "Cancelado" || !p.persona) return;
+    const clean = resolveCanonicalClientName(state, p.persona);
+    const k = clientKey(clean);
+    if (!k) return;
+    const cur = stats.get(k) || { nombre: clean, count: 0, inActive: 0 };
+    cur.count += 1;
+    if (p.ciclo === activeCyc) cur.inActive += 1;
+    stats.set(k, cur);
+  });
+  return Array.from(stats.values())
+    .sort((a, b) => (b.inActive - a.inActive) || (b.count - a.count) || a.nombre.localeCompare(b.nombre, "es"))
+    .slice(0, limit)
+    .map((x) => x.nombre);
+}
+
+export function recalculatePricingForRules(state, options = {}) {
+  const descPct = Number(state.config.descMayorPct) || 25;
+  const redond = Number(state.config.redondeo) || 1000;
+  const includeActiveOrders = Boolean(options.includeActiveOrders);
+  const now = new Date().toISOString();
+  let catalogUpdated = 0;
+  let ordersUpdated = 0;
+
+  (state.catalogo || []).forEach((c) => {
+    const rev = Number(c.precioRevista) || 0;
+    if (rev <= 0) return;
+    const nextMay = calcMayorFromRevista(rev, descPct);
+    const nextInt = calcIntermedio(nextMay, rev, redond);
+    if (c.precioMayor !== nextMay || c.precioIntermedio !== nextInt) {
+      c.precioMayor = nextMay;
+      c.precioIntermedio = nextInt;
+      c.updatedAt = now;
+      catalogUpdated += 1;
+    }
+  });
+
+  if (includeActiveOrders) {
+    const activeCyc = state.config.cicloActivo;
+    (state.pedidos || []).forEach((p) => {
+      if (p.ciclo !== activeCyc || p.estado !== "En preparación") return;
+      const rev = Number(p.precioRevista) || 0;
+      if (rev <= 0) return;
+      const nextMay = calcMayorFromRevista(rev, descPct);
+      const nextInt = calcIntermedio(nextMay, rev, redond);
+      if (p.precioMayor !== nextMay || p.precioIntermedio !== nextInt) {
+        p.precioMayor = nextMay;
+        p.precioIntermedio = nextInt;
+        p.updatedAt = now;
+        ordersUpdated += 1;
+      }
+    });
+  }
+
+  return { catalogUpdated, ordersUpdated };
+}
+
+export function buildNaturaOrderChecklist(state, cicloNombre) {
+  const map = new Map();
+  (state.pedidos || []).forEach((p) => {
+    if (p.ciclo !== cicloNombre || p.estado === "Cancelado") return;
+    const code = String(p.codigo || "SIN-COD").trim();
+    const qty = Number(p.cantidad) || 1;
+    const pts = (Number(p.puntosUnit) || 0) * qty;
+    const cost = (Number(p.precioMayor) || 0) * qty;
+    const key = code === "SIN-COD" ? `NOCOD::${p.producto}` : code;
+    const cur = map.get(key) || {
+      key,
+      codigo: code,
+      producto: p.producto,
+      cantidad: 0,
+      puntosTotal: 0,
+      costoTotal: 0,
+      personas: [],
+    };
+    cur.cantidad += qty;
+    cur.puntosTotal += pts;
+    cur.costoTotal += cost;
+    cur.personas.push(qty > 1 ? `${p.persona} (${qty})` : p.persona);
+    map.set(key, cur);
+  });
+  return Array.from(map.values()).sort(
+    (a, b) => (b.puntosTotal - a.puntosTotal) || a.codigo.localeCompare(b.codigo)
+  );
+}
+
+export function groupOrdersByClient(orders) {
+  const map = new Map();
+  (orders || []).forEach((p) => {
+    const clean = normalizeClientName(p.persona || "Sin nombre");
+    const k = `${p.tipo === "Propio Alma" ? "OWN::" : ""}${clientKey(clean)}`;
+    const cur = map.get(k) || {
+      key: k,
+      nombre: clean,
+      isPropio: p.tipo === "Propio Alma",
+      items: [],
+      totalCobro: 0,
+      totalCosto: 0,
+      totalUds: 0,
+      pendientesEntrega: 0,
+    };
+    const qty = Number(p.cantidad) || 1;
+    cur.items.push(p);
+    cur.totalUds += qty;
+    if (p.estado !== "Cancelado") {
+      cur.totalCosto += (Number(p.precioMayor) || 0) * qty;
+      if (p.tipo !== "Propio Alma") cur.totalCobro += (Number(p.precioIntermedio) || 0) * qty;
+      if (p.estado !== "Entregado") cur.pendientesEntrega += 1;
+    }
+    map.set(k, cur);
+  });
+  return Array.from(map.values()).sort(
+    (a, b) => (Number(a.isPropio) - Number(b.isPropio)) || (b.pendientesEntrega - a.pendientesEntrega) || a.nombre.localeCompare(b.nombre, "es")
+  );
+}
+
 export function computeCycleMetrics(state, cicloNombre) {
   const rows = (state.pedidos || []).filter((p) => p.ciclo === cicloNombre && p.estado !== "Cancelado");
   let puntos = 0;
@@ -165,6 +284,8 @@ export function computeProductAlerts(state, today = todayISO()) {
   const minMonths = Number(state.config.mesesRecompra) || 3;
   const descPct = state.config.descMayorPct;
   const redond = state.config.redondeo;
+  const activeCyc = state.config.cicloActivo;
+  const avisadasSet = new Set((state.alertasAvisadas && state.alertasAvisadas[activeCyc]) || []);
 
   (state.pedidos || []).forEach((p) => {
     if (p.tipo === "Propio Alma" || p.estado === "Cancelado" || !p.persona || !p.codigo) return;
@@ -173,6 +294,7 @@ export function computeProductAlerts(state, today = todayISO()) {
     const dt = getCycleDate(state, p.ciclo);
     if (!hist[key]) {
       hist[key] = {
+        alertKey: key,
         cliente: canonical, codigo: p.codigo, producto: p.producto,
         categoria: p.categoria || "Otros", aroma: p.aroma || "",
         ultimoCiclo: p.ciclo, ultimaFecha: dt, veces: Number(p.cantidad) || 1,
@@ -224,6 +346,7 @@ export function computeProductAlerts(state, today = todayISO()) {
     return {
       ...h, producto, categoria, aroma, vigente, enPromo, stockUds,
       precioMayor, precioIntermedio, precioRevista, meses, tipo, etiqueta, badge, prio,
+      avisado: avisadasSet.has(h.alertKey),
     };
-  }).sort((a, b) => (a.prio - b.prio) || (b.meses - a.meses) || a.cliente.localeCompare(b.cliente, "es"));
+  }).sort((a, b) => (Number(a.avisado) - Number(b.avisado)) || (a.prio - b.prio) || (b.meses - a.meses) || a.cliente.localeCompare(b.cliente, "es"));
 }

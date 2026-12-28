@@ -246,12 +246,23 @@ export async function saveStateToGoogleSheets(state, options = {}) {
     };
   }
 
+  const effectiveCatalog = options.catalogOmitted
+    ? (current.data?.catalogo || null)
+    : state.catalogo;
+  if (!Array.isArray(effectiveCatalog)) {
+    return { needsFullCatalog: true };
+  }
+
   const nextRev = current.rev + 1;
   const savedAt = new Date().toISOString();
-  const nextCatalogHash = hashCatalog(state.catalogo);
-  const shouldUpdateCatalog = createdSheets || !existing.has(MIRROR_SHEETS.catalogo) || nextCatalogHash !== current.catalogHash;
+  const nextCatalogHash = options.catalogOmitted && current.catalogHash
+    ? current.catalogHash
+    : hashCatalog(effectiveCatalog);
+  const shouldUpdateCatalog = !options.catalogOmitted && (
+    createdSheets || !existing.has(MIRROR_SHEETS.catalogo) || nextCatalogHash !== current.catalogHash
+  );
 
-  const stateToSave = { ...state, rev: nextRev, updatedAt: savedAt };
+  const stateToSave = { ...state, catalogo: effectiveCatalog, rev: nextRev, updatedAt: savedAt };
   const chunks = chunkJsonString(JSON.stringify(stateToSave));
   const tables = buildMirrorTables(stateToSave);
 
@@ -304,10 +315,10 @@ export async function saveStateToGoogleSheets(state, options = {}) {
     savedAt,
     catalogSynced: shouldUpdateCatalog,
     counts: {
-      pedidos: (state.pedidos || []).length,
-      pagos: (state.pagos || []).length,
-      stock: (state.stock || []).length,
-      catalogo: (state.catalogo || []).length,
+      pedidos: (stateToSave.pedidos || []).length,
+      pagos: (stateToSave.pagos || []).length,
+      stock: (stateToSave.stock || []).length,
+      catalogo: effectiveCatalog.length,
     },
   };
 }
